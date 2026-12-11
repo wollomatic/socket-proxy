@@ -147,10 +147,11 @@ func main() {
 
 	// start per-container unix sockets if configured
 	var allowListSocks *allowListSockets
+	allowListSocksCancel := func() {} // stops following Docker; called at shutdown, because os.Exit skips deferred calls
 	if cfg.AllowListSocketDir != "" {
 		allowListSocks = newAllowListSockets(cfg)
-		allowListSocksCtx, allowListSocksCancel := context.WithCancel(context.Background())
-		defer allowListSocksCancel()
+		var allowListSocksCtx context.Context
+		allowListSocksCtx, allowListSocksCancel = context.WithCancel(context.Background())
 		go allowListSocks.run(allowListSocksCtx)
 		slog.Info("per-container unix sockets enabled", "allowlistsocketdir", cfg.AllowListSocketDir)
 	}
@@ -179,11 +180,21 @@ func main() {
 	// Try to shut down gracefully
 	ctx, cancel := context.WithTimeout(context.Background(), time.Duration(int64(cfg.ShutdownGraceTime))*time.Second) // #nosec G115 - we validated the integer size in config.go
 	defer cancel()
+	// the per-container sockets get the same grace time as the main server, and drain at the same time
+	allowListSocksCancel()
+	var allowListSocksDone chan struct{}
+	if allowListSocks != nil {
+		allowListSocksDone = make(chan struct{})
+		go func() {
+			allowListSocks.shutdownGracefully(ctx)
+			close(allowListSocksDone)
+		}()
+	}
 	if err := srv.Shutdown(ctx); err != nil {
 		slog.Warn("timeout stopping server", "error", err)
 	}
-	if allowListSocks != nil {
-		allowListSocks.shutdown()
+	if allowListSocksDone != nil {
+		<-allowListSocksDone
 	}
 	slog.Info("shutdown finished - exiting", "exit code", exitCode)
 	os.Exit(exitCode)

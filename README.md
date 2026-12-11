@@ -158,14 +158,30 @@ A full compose example is available [on the repository's wiki](https://github.co
 In unix socket mode there is no client IP address, so per-container allowlists cannot be looked up by IP. With `-allowlistsocketdir=/run/socket-proxy` (`SP_ALLOWLISTSOCKETDIR`; requires `-proxysocketendpoint`), socket-proxy instead creates one socket per container that has `socket-proxy.allow.*` labels, at `/run/socket-proxy/<container name>/docker.sock`, serving only that container's labels. A client can only use the socket it can reach in the filesystem, so mount **only the directory of that container**: not the parent directory, and not the socket file itself, because a file bind mount keeps pointing at the old socket after socket-proxy restarts. Containers without allow labels get no socket; the default socket (`-proxysocketendpoint`) keeps the default allowlist.
 
 ```yaml
+services:
+
+  socket-proxy:
+    image: docker.io/wollomatic/socket-proxy:1
+    command:
+      - '-proxysocketendpoint=/run/socket-proxy-default/docker.sock' # the default socket, with the default allowlist
+      - '-allowlistsocketdir=/run/socket-proxy'
+    volumes:
+      - /var/run/docker.sock:/var/run/docker.sock:ro
+      - /run/socket-proxy:/run/socket-proxy                         # the host directory that holds one directory per container
+      - /run/socket-proxy-default:/run/socket-proxy-default
+    network_mode: none
+
   traefik:
     command:
       - --providers.docker.endpoint=unix:///var/run/docker-proxy/docker.sock
     volumes:
-      - /run/socket-proxy/traefik:/var/run/docker-proxy:ro
+      - /run/socket-proxy/traefik:/var/run/docker-proxy:ro          # only its own directory
     labels:
-      - socket-proxy.allow.get=/containers/json
+      - socket-proxy.allow.get=/v1\..{1,2}/(version|containers/.*|events.*)
+      - socket-proxy.allow.head=/_ping
 ```
+
+socket-proxy mounts the whole host directory, so it can create all the per-container directories in it. A consumer mounts only its own directory. The labels are the allowlist of the Traefik container: Traefik sends the Docker API version in its requests, so the paths have to match with the version in front of them, and it checks the API version with `HEAD /_ping` (see the examples further down for other applications).
 
 The directory is mounted at a path of its own, so the application has to be pointed at `<mount path>/docker.sock` (here with Traefik's `--providers.docker.endpoint`; many other tools read the `DOCKER_HOST` environment variable, for example `DOCKER_HOST=unix:///var/run/docker-proxy/docker.sock`). If an application only works with `/var/run/docker.sock`, you can mount the directory onto `/var/run` instead. In most images `/var/run` is a symlink to `/run`, so this replaces the container's entire `/run` (and makes it read-only with `:ro`). Do not mount the socket file itself to get that path: it stops working when socket-proxy restarts.
 
@@ -179,7 +195,9 @@ Requirements and limits:
 + A container's labels are its own policy. Anyone who can create containers with arbitrary labels can grant themselves any allowlist, so do not allow container creation to untrusted clients.
 + Bind mount restrictions: a labelled container uses the `socket-proxy.allow.bindmountfrom` label if it has one, otherwise the global `-allowbindmountfrom`. With neither set, bind mounts are not restricted. Never allow a bind mount source that contains `-allowlistsocketdir` (for example `/run` when the directory is `/run/socket-proxy`): a client that may create containers could then mount another container's socket directory and use that container's allowlist.
 + Docker Swarm is not supported for per-container allowlists for now (the default allowlist works as usual).
-+ A socket stays while its container exists (including when stopped) and is removed when the container is destroyed. Container renames are not tracked. If a different container later takes over a name that is still in use by a socket (for example after a rename), socket-proxy deletes the old socket and its directory and creates new ones, so the previous container loses access until it is recreated and cannot use the new container's allowlist. The socket path is limited to about 107 bytes, so keep the directory path short.
++ A socket stays while its container exists (including when stopped) and is removed when the container is destroyed. Its directory stays, so the consumer keeps working when socket-proxy restarts. Container renames are not tracked. If a different container takes over a name whose previous owner still exists (for example after a rename), socket-proxy deletes the old socket and its directory and creates new ones, so the previous container loses access until it is recreated and cannot use the new container's allowlist. socket-proxy records the owner of each directory in `<dir>/.owner.<container name>`, so it also notices this when the name changed hands while socket-proxy was not running; if the previous owner has been destroyed, the directory is simply used again.
++ A container that is already started when it takes over a name still has the old directory mounted, which is then deleted, and has to be restarted (socket-proxy logs a warning). Docker does not wait for socket-proxy, so when you replace a container that is still there under the same name, create the new container first, wait until its socket exists, and then start it.
++ The socket path is limited to about 107 bytes, so keep the directory path short.
 
 #### Setting up the IP address or hostname allowlist
 

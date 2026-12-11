@@ -12,6 +12,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -258,6 +259,8 @@ type fakeDaemon struct {
 	eventConns int
 	endFirst   bool // end the first event stream right away, to simulate a broken connection
 	events     chan events.Message
+	listStatus int // if set, the container list fails with this HTTP status
+	streams    int // event streams that are open right now
 }
 
 func newFakeDaemon(t *testing.T, containers string) *fakeDaemon {
@@ -280,6 +283,13 @@ func (d *fakeDaemon) serve(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Api-Version", "1.50")
 		_, _ = w.Write([]byte("OK"))
 	case strings.HasSuffix(r.URL.Path, "/containers/json"):
+		d.mu.Lock()
+		status := d.listStatus
+		d.mu.Unlock()
+		if status != 0 {
+			http.Error(w, "list failed", status)
+			return
+		}
 		if r.URL.Query().Get("all") != "1" {
 			d.t.Errorf("stopped containers must be listed too (all=1), got %q", r.URL.RawQuery)
 		}
@@ -292,7 +302,13 @@ func (d *fakeDaemon) serve(w http.ResponseWriter, r *http.Request) {
 		d.mu.Lock()
 		d.eventConns++
 		first := d.eventConns == 1
+		d.streams++
 		d.mu.Unlock()
+		defer func() {
+			d.mu.Lock()
+			d.streams--
+			d.mu.Unlock()
+		}()
 		w.Header().Set("Content-Type", "application/json")
 		w.WriteHeader(http.StatusOK)
 		w.(http.Flusher).Flush()
@@ -321,6 +337,12 @@ func (d *fakeDaemon) setContainers(list string) {
 
 func (d *fakeDaemon) emit(action events.Action, id string) {
 	d.events <- events.Message{Type: "container", Action: action, Actor: events.Actor{ID: id}}
+}
+
+func (d *fakeDaemon) openStreams() int {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	return d.streams
 }
 
 func (d *fakeDaemon) connections() int {
@@ -534,8 +556,15 @@ func TestEnsureCreatesSocketPrivately(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(entries) != 1 || entries[0].Name() != "svc" {
-		t.Errorf("only the container directory may be left in the base directory, got %v", entries)
+	var names []string
+	for _, e := range entries {
+		names = append(names, e.Name())
+	}
+	if !slices.Equal(names, []string{ownerFilePrefix + "svc", "svc"}) {
+		t.Errorf("only the container directory and the record of its owner may be left in the base directory, got %v", names)
+	}
+	if got := readOwner(base, "svc"); got != "id" {
+		t.Errorf("owner of the directory = %q, want %q", got, "id")
 	}
 }
 
@@ -675,6 +704,7 @@ func TestRunReconnectsAndReconciles(t *testing.T) {
 	t.Cleanup(ps.shutdown)
 
 	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel() // also when a polling assertion below fails, or the fake daemon's Close waits for the open event stream
 	done := make(chan struct{})
 	go func() { ps.run(ctx); close(done) }()
 
@@ -737,5 +767,276 @@ func TestEnsureSameContainerKeepsSocket(t *testing.T) {
 	c := unixClient(path)
 	if got := status(t, c, "/info"); got != http.StatusForbidden {
 		t.Errorf("refreshed allowlist must replace the old one: /info = %d, want 403", got)
+	}
+}
+
+// If listing the containers fails after the event stream has been opened, runOnce must end that
+// stream again. Otherwise every retry leaves a connection and a goroutine behind.
+func TestRunOnceEndsEventStreamWhenListFails(t *testing.T) {
+	d := newFakeDaemon(t, "[]")
+	d.mu.Lock()
+	d.listStatus = http.StatusInternalServerError
+	d.mu.Unlock()
+	ps := testAllowListSockets(filepath.Join(t.TempDir(), "p"), d.sock, nil)
+	t.Cleanup(ps.shutdown)
+
+	if err := ps.runOnce(context.Background()); err == nil {
+		t.Fatal("runOnce should fail when the container list fails")
+	}
+	waitFor(t, "the event stream to be closed again", func() bool { return d.openStreams() == 0 })
+}
+
+// useBackend starts a fake Docker API on a unix socket and points the proxy at it.
+func useBackend(t *testing.T, h http.HandlerFunc) string {
+	t.Helper()
+	dockerSock := filepath.Join(t.TempDir(), "docker.sock")
+	l, err := net.Listen("unix", dockerSock)
+	if err != nil {
+		t.Fatal(err)
+	}
+	backend := httptest.NewUnstartedServer(h)
+	backend.Listener = l
+	backend.Start()
+	t.Cleanup(backend.Close)
+
+	prevCfg, prevProxy := cfg, socketProxy
+	t.Cleanup(func() { cfg, socketProxy = prevCfg, prevProxy })
+	cfg = &config.Config{SocketPath: dockerSock}
+	dummy, _ := url.Parse("http://localhost")
+	socketProxy = httputil.NewSingleHostReverseProxy(dummy)
+	tr := &http.Transport{DialContext: func(context.Context, string, string) (net.Conn, error) { return net.Dial("unix", dockerSock) }}
+	socketProxy.Transport = tr
+	t.Cleanup(tr.CloseIdleConnections)
+	return dockerSock
+}
+
+// Per-container sockets get the shutdown grace time like the main server: a request that is
+// running can finish, and whatever is still running when the time is over is cut off.
+func TestShutdownGraceTime(t *testing.T) {
+	for _, tt := range []struct {
+		name       string
+		grace      time.Duration
+		wantStatus int // 0: the request fails
+	}{
+		{name: "finishes", grace: 10 * time.Second, wantStatus: http.StatusOK},
+		{name: "cut_off", grace: 100 * time.Millisecond, wantStatus: 0},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			started := make(chan struct{}, 1)
+			release := make(chan struct{})
+			var releaseOnce sync.Once
+			releaseBackend := func() { releaseOnce.Do(func() { close(release) }) }
+			dockerSock := useBackend(t, func(w http.ResponseWriter, r *http.Request) {
+				started <- struct{}{}
+				<-release
+				_, _ = w.Write([]byte("ok"))
+			})
+			// registered after the backend, so it runs before the backend's Close, which waits for its handlers
+			t.Cleanup(releaseBackend)
+			base := filepath.Join(t.TempDir(), "p")
+			ps := testAllowListSockets(base, dockerSock, nil)
+			t.Cleanup(ps.shutdown)
+			if err := ps.ensure(allowGET("id", "svc", "/slow")); err != nil {
+				t.Fatal(err)
+			}
+
+			result := make(chan int, 1)
+			go func() {
+				resp, err := unixClient(filepath.Join(base, "svc", allowListSocketName)).Get("http://x/slow")
+				if err != nil {
+					result <- 0
+					return
+				}
+				defer resp.Body.Close()
+				_, _ = io.Copy(io.Discard, resp.Body)
+				result <- resp.StatusCode
+			}()
+			<-started
+
+			ctx, cancel := context.WithTimeout(context.Background(), tt.grace)
+			defer cancel()
+			done := make(chan struct{})
+			go func() { ps.shutdownGracefully(ctx); close(done) }()
+
+			if tt.wantStatus == http.StatusOK {
+				select {
+				case <-done:
+					t.Fatal("shutdown must wait for the running request")
+				case <-time.After(200 * time.Millisecond):
+				}
+				releaseBackend()
+			}
+			select {
+			case <-done:
+			case <-time.After(5 * time.Second):
+				t.Fatal("shutdown did not finish")
+			}
+			if got := <-result; got != tt.wantStatus {
+				t.Errorf("status of the running request = %d, want %d", got, tt.wantStatus)
+			}
+			if socketExists(base, "svc") {
+				t.Error("the socket must be removed after shutdown")
+			}
+		})
+	}
+}
+
+// The socket directory is resolved once. A symlink in the configured path that is pointed
+// somewhere else later must not change which directory is used, or deleted.
+func TestBaseDirIsResolvedOnce(t *testing.T) {
+	tmp := t.TempDir()
+	mk := func(path string) {
+		t.Helper()
+		if err := os.MkdirAll(path, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Chmod(path, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	real1, real2 := filepath.Join(tmp, "real1"), filepath.Join(tmp, "real2")
+	mk(real1)
+	mk(filepath.Join(real2, "svc"))
+	keep := filepath.Join(real2, "svc", "keep")
+	if err := os.WriteFile(keep, []byte("x"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	link := filepath.Join(tmp, "link")
+	if err := os.Symlink(real1, link); err != nil {
+		t.Fatal(err)
+	}
+	ps := testAllowListSockets(link, "/nonexistent", nil)
+	t.Cleanup(ps.shutdown)
+
+	if err := ps.ensure(allowGET("old-id", "svc", "/info")); err != nil {
+		t.Fatal(err)
+	}
+	if !socketExists(real1, "svc") {
+		t.Fatal("the socket must be created in the directory the link pointed to")
+	}
+
+	// someone points the link at another directory
+	if err := os.Remove(link); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(real2, link); err != nil {
+		t.Fatal(err)
+	}
+	// a takeover removes the old directory: it must be the one that was validated
+	if err := ps.ensure(allowGET("new-id", "svc", "/info")); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(keep); err != nil {
+		t.Errorf("a file in the retargeted directory was removed: %v", err)
+	}
+	if !socketExists(real1, "svc") || socketExists(real2, "svc") {
+		t.Error("the sockets must stay in the directory that was validated")
+	}
+}
+
+// containerNoLabels builds a container without allow labels for the fake daemon.
+func containerNoLabels(id, name string) string {
+	return `{"Id":"` + id + `","Names":["/` + name + `"],"Labels":{}}`
+}
+
+// reconcileAfterRestart starts a new allowListSockets on base, as after a restart of socket-proxy.
+func reconcileAfterRestart(t *testing.T, d *fakeDaemon, base string) *allowListSockets {
+	t.Helper()
+	ps := testAllowListSockets(base, d.sock, nil)
+	t.Cleanup(ps.shutdown)
+	if err := ps.reconcile(context.Background(), d.client()); err != nil {
+		t.Fatal(err)
+	}
+	return ps
+}
+
+// Across a restart of socket-proxy, the directory of a container stays, so that its consumer
+// keeps working without being recreated.
+func TestRestartKeepsDirectoryOfSameContainer(t *testing.T) {
+	d := newFakeDaemon(t, "["+containerJSON("aaaa1111aaaa1111", "svc", "/info")+"]")
+	base := filepath.Join(t.TempDir(), "p")
+	first := reconcileAfterRestart(t, d, base)
+	// A file in the directory shows whether the same directory is still used: a new directory
+	// would be empty. Comparing inodes is not reliable, a new directory can get the number back.
+	keep := filepath.Join(base, "svc", "keep")
+	if err := os.WriteFile(keep, []byte("x"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	first.shutdown()
+
+	reconcileAfterRestart(t, d, base)
+	if _, err := os.Stat(keep); err != nil {
+		t.Errorf("the directory of the same container must survive a restart: %v", err)
+	}
+	if !socketExists(base, "svc") {
+		t.Error("the socket must be back after the restart")
+	}
+}
+
+// If the previous owner of a name is gone, nobody can still hold its directory, so the new
+// container may simply use it, also when it was started while socket-proxy was not running.
+func TestRestartKeepsDirectoryWhenPreviousOwnerIsGone(t *testing.T) {
+	d := newFakeDaemon(t, "["+containerJSON("aaaa1111aaaa1111", "svc", "/info")+"]")
+	base := filepath.Join(t.TempDir(), "p")
+	first := reconcileAfterRestart(t, d, base)
+	// A file in the directory shows whether the same directory is still used: a new directory
+	// would be empty. Comparing inodes is not reliable, a new directory can get the number back.
+	keep := filepath.Join(base, "svc", "keep")
+	if err := os.WriteFile(keep, []byte("x"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	first.shutdown()
+
+	d.setContainers("[" + containerJSON("bbbb2222bbbb2222", "svc", "/version") + "]") // the old container was destroyed
+	reconcileAfterRestart(t, d, base)
+	if _, err := os.Stat(keep); err != nil {
+		t.Errorf("the directory must be kept when the previous owner no longer exists: %v", err)
+	}
+	if got := readOwner(base, "svc"); got != "bbbb2222bbbb2222" {
+		t.Errorf("owner = %q, want the new container", got)
+	}
+}
+
+// The previous owner (for example renamed) still exists and may still have the directory mounted.
+// It must not be able to reach the socket of the container that took over the name.
+func TestRestartReplacesDirectoryOfLivingPreviousOwner(t *testing.T) {
+	if _, err := os.Stat("/proc/self/fd"); err != nil {
+		t.Skip("needs /proc to reach a deleted directory through an open descriptor")
+	}
+	d := newFakeDaemon(t, "["+containerJSON("aaaa1111aaaa1111", "svc", "/info")+"]")
+	base := filepath.Join(t.TempDir(), "p")
+	first := reconcileAfterRestart(t, d, base)
+	dir := filepath.Join(base, "svc")
+	before, err := os.Stat(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	mounted, err := os.Open(dir) // stands in for the old container's bind mount, which follows the directory
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer mounted.Close()
+	first.shutdown()
+
+	// while socket-proxy is down, the old container is renamed and a new one takes its name
+	d.setContainers("[" + containerNoLabels("aaaa1111aaaa1111", "svc-old") + "," + containerJSON("bbbb2222bbbb2222", "svc", "/version") + "]")
+	reconcileAfterRestart(t, d, base)
+
+	after, err := os.Stat(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if os.SameFile(before, after) {
+		t.Error("the directory of a living previous owner must be replaced")
+	}
+	viaOldMount := filepath.Join("/proc/self/fd", strconv.Itoa(int(mounted.Fd())), allowListSocketName)
+	if _, err := os.Lstat(viaOldMount); err == nil {
+		t.Error("the new socket must not be reachable through the old directory")
+	}
+	if !socketExists(base, "svc") {
+		t.Error("the new container must have a socket")
+	}
+	if got := readOwner(base, "svc"); got != "bbbb2222bbbb2222" {
+		t.Errorf("owner = %q, want the new container", got)
 	}
 }

@@ -71,6 +71,7 @@ type allowListSockets struct {
 	mutex   sync.Mutex
 	byName  map[string]*allowListSocket
 	stopped bool
+	base    string // dir with symlinks resolved; fixed after the first successful check, so it cannot be retargeted later
 }
 
 func newAllowListSockets(cfg *config.Config) *allowListSockets {
@@ -101,6 +102,11 @@ func (ps *allowListSockets) run(ctx context.Context) {
 }
 
 func (ps *allowListSockets) runOnce(ctx context.Context) error {
+	// Cancelling on every return also ends the event stream when we give up early (for example
+	// when listing the containers fails), so retries do not leave streams and goroutines behind.
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+
 	dockerClient, err := client.NewClientWithOpts(
 		client.WithHost("unix://"+ps.socket),
 		client.WithAPIVersionNegotiation(),
@@ -152,6 +158,10 @@ func (ps *allowListSockets) reconcile(ctx context.Context, dockerClient *client.
 		return err
 	}
 	seen := make(map[string]bool)
+	alive := make(map[string]bool, len(containers))
+	for _, cntr := range containers {
+		alive[cntr.ID] = true
+	}
 	for _, cntr := range containers {
 		allowList, ok, err := config.ContainerAllowList(cntr)
 		if err != nil {
@@ -159,6 +169,10 @@ func (ps *allowListSockets) reconcile(ctx context.Context, dockerClient *client.
 			continue
 		}
 		if !ok {
+			continue
+		}
+		if err := ps.replaceDirectoryOfLivingPreviousOwner(allowList, alive); err != nil {
+			slog.Warn("allowlist sockets: cannot create socket", "container", allowList.ContainerName, "error", err)
 			continue
 		}
 		if err := ps.ensure(allowList); err != nil {
@@ -222,6 +236,14 @@ func (ps *allowListSockets) ensure(allowList config.AllowList) error {
 	if ps.stopped {
 		return errors.New("shutting down")
 	}
+	// Validate the socket directory, and resolve it once, before anything is created or removed
+	// in it. All paths below are built from the resolved directory, never from the configured one.
+	base, err := ps.checkBaseDir()
+	if err != nil {
+		return err
+	}
+	dir := filepath.Join(base, name)
+	path := filepath.Join(dir, allowListSocketName)
 	if existing, ok := ps.byName[name]; ok {
 		if existing.id == allowList.ID {
 			existing.set(allowList)
@@ -233,19 +255,14 @@ func (ps *allowListSockets) ensure(allowList config.AllowList) error {
 		// container is left with a deleted, empty directory and the new one gets a fresh one.
 		delete(ps.byName, name)
 		existing.close()
-		if err := os.RemoveAll(filepath.Join(ps.dir, name)); err != nil {
+		if err := os.RemoveAll(dir); err != nil {
 			return fmt.Errorf("cannot replace the directory of the previous container named %q: %w", name, err)
 		}
-		slog.Info("allowlist socket replaced, a new container took the name", "container", name)
+		slog.Warn("allowlist socket replaced, a new container took the name: a container that was already started before this still has the old directory mounted and must be restarted", "container", name)
 	}
 
-	if err := ps.checkBaseDir(); err != nil {
-		return err
-	}
-	dir := filepath.Join(ps.dir, name)
-	path := filepath.Join(dir, allowListSocketName)
 	// the socket is first created at a temporary path, so check that one as well
-	tempPath := filepath.Join(ps.dir, strings.Repeat("t", tempDirMaxLen), allowListSocketName)
+	tempPath := filepath.Join(base, strings.Repeat("t", tempDirMaxLen), allowListSocketName)
 	for _, candidate := range []string{path, tempPath} {
 		if n := len(candidate); n > maxUnixSocketPath {
 			return fmt.Errorf("socket path is too long for a unix socket (%d > %d bytes): %s; use a shorter -allowlistsocketdir", n, maxUnixSocketPath, candidate)
@@ -260,12 +277,16 @@ func (ps *allowListSockets) ensure(allowList config.AllowList) error {
 	if fi, err := os.Lstat(path); err == nil && fi.Mode()&os.ModeSocket == 0 {
 		return fmt.Errorf("%s exists and is not a socket", path)
 	}
+	// remember who this directory belongs to, also across restarts of socket-proxy
+	if err := writeOwner(base, name, allowList.ID); err != nil {
+		return err
+	}
 
 	// The container's directory may be writable by the container itself, and chmod follows
 	// symlinks. So create and chmod the socket in a private directory that only we can
 	// reach, then move it into place; rename does not follow symlinks and replaces a stale
 	// socket atomically.
-	tempDir, err := os.MkdirTemp(ps.dir, tempDirPrefix)
+	tempDir, err := os.MkdirTemp(base, tempDirPrefix)
 	if err != nil {
 		return err
 	}
@@ -315,37 +336,118 @@ func (ps *allowListSockets) ensure(allowList config.AllowList) error {
 // because they could plant symlinks or replace sockets inside it. The directory must belong
 // to the user running socket-proxy and must not be writable by group or others, and the same
 // must hold for every parent directory (a sticky directory like /tmp is fine, and root may own a parent).
-func (ps *allowListSockets) checkBaseDir() error {
-	if err := os.MkdirAll(ps.dir, 0o755); err != nil { // #nosec G301 -- traversable by container mounts; writes are refused below
-		return err
+//
+// It returns the directory with all symlinks resolved. The first successful check fixes this
+// resolved path, and everything is done through it from then on: a symlink in the configured
+// path can no longer be pointed somewhere else after the check, and the directories that are
+// checked are the ones that are really used.
+func (ps *allowListSockets) checkBaseDir() (string, error) {
+	resolved := ps.base
+	if resolved == "" {
+		resolved = ps.dir
 	}
-	resolved, err := filepath.EvalSymlinks(ps.dir)
-	if err != nil {
-		return err
+	if err := os.MkdirAll(resolved, 0o755); err != nil { // #nosec G301 -- traversable by container mounts; writes are refused below
+		return "", err
+	}
+	if ps.base == "" {
+		var err error
+		if resolved, err = filepath.EvalSymlinks(resolved); err != nil {
+			return "", err
+		}
 	}
 	euid := uint32(os.Geteuid()) // #nosec G115 -- a uid is never negative
 	for dir, first := resolved, true; ; dir, first = filepath.Dir(dir), false {
 		fi, err := os.Stat(dir)
 		if err != nil {
-			return err
+			return "", err
 		}
 		st, ok := fi.Sys().(*syscall.Stat_t)
 		if !ok {
-			return errors.New("cannot determine the owner of " + dir)
+			return "", errors.New("cannot determine the owner of " + dir)
 		}
 		if first && st.Uid != euid {
-			return fmt.Errorf("%s is owned by uid %d, not by the user running socket-proxy (uid %d)", dir, st.Uid, euid)
+			return "", fmt.Errorf("%s is owned by uid %d, not by the user running socket-proxy (uid %d)", dir, st.Uid, euid)
 		}
 		if st.Uid != euid && st.Uid != 0 {
-			return fmt.Errorf("parent directory %s is owned by uid %d, who could replace %s", dir, st.Uid, ps.dir)
+			return "", fmt.Errorf("parent directory %s is owned by uid %d, who could replace %s", dir, st.Uid, ps.dir)
 		}
 		if fi.Mode().Perm()&0o022 != 0 && fi.Mode()&os.ModeSticky == 0 {
-			return fmt.Errorf("%s is writable by group or others (mode %o); restrict it to the user running socket-proxy", dir, fi.Mode().Perm())
+			return "", fmt.Errorf("%s is writable by group or others (mode %o); restrict it to the user running socket-proxy", dir, fi.Mode().Perm())
 		}
 		if dir == filepath.Dir(dir) {
-			return nil
+			ps.base = resolved
+			return resolved, nil
 		}
 	}
+}
+
+// ownerFilePrefix names the files in the socket directory that record which container a
+// directory belongs to. Container names start with a letter or digit, so these never clash with
+// a container directory. Consumers only mount their own directory, so they cannot reach them.
+const ownerFilePrefix = ".owner."
+
+func ownerFile(base, name string) string {
+	return filepath.Join(base, ownerFilePrefix+name)
+}
+
+// readOwner returns the ID of the container that directory <base>/<name> was last given to, or "".
+func readOwner(base, name string) string {
+	b, err := os.ReadFile(ownerFile(base, name)) // #nosec G304 -- name has been checked with containerNameRegexp
+	if err != nil {
+		return ""
+	}
+	return strings.TrimSpace(string(b))
+}
+
+// writeOwner records the container that directory <base>/<name> is given to. It replaces the
+// file in one step, so a crash never leaves a half-written record.
+func writeOwner(base, name, id string) error {
+	tmp, err := os.CreateTemp(base, ".o")
+	if err != nil {
+		return err
+	}
+	_, writeErr := tmp.WriteString(id)
+	if err := errors.Join(writeErr, tmp.Close()); err != nil {
+		_ = os.Remove(tmp.Name())
+		return err
+	}
+	if err := os.Rename(tmp.Name(), ownerFile(base, name)); err != nil {
+		_ = os.Remove(tmp.Name())
+		return err
+	}
+	return nil
+}
+
+// replaceDirectoryOfLivingPreviousOwner covers a name that changed hands while socket-proxy was
+// not running, which the in-memory registry cannot know about: if the directory was last given to
+// a different container that still exists (for example one that was renamed), that container may
+// still have the directory mounted, so the directory is replaced, just like a takeover while
+// running. If the previous owner is gone, the directory is kept, so consumers keep working across
+// a restart of socket-proxy.
+func (ps *allowListSockets) replaceDirectoryOfLivingPreviousOwner(allowList config.AllowList, alive map[string]bool) error {
+	name := allowList.ContainerName
+	if !containerNameRegexp.MatchString(name) {
+		return nil // ensure reports this
+	}
+	ps.mutex.Lock()
+	defer ps.mutex.Unlock()
+	if _, known := ps.byName[name]; known || ps.stopped {
+		return nil // a known name is handled by ensure
+	}
+	base, err := ps.checkBaseDir()
+	if err != nil {
+		return nil // ensure reports this
+	}
+	previous := readOwner(base, name)
+	if previous == "" || previous == allowList.ID || !alive[previous] {
+		return nil
+	}
+	if err := os.RemoveAll(filepath.Join(base, name)); err != nil {
+		return fmt.Errorf("cannot replace the directory of the previous container named %q: %w", name, err)
+	}
+	_ = os.Remove(ownerFile(base, name))
+	slog.Warn("allowlist socket directory replaced, a new container took the name while socket-proxy was not running: a container that was already started before this still has the old directory mounted and must be restarted", "container", name, "previous", shortID(previous))
+	return nil
 }
 
 func (ps *allowListSockets) removeByID(id string) {
@@ -367,32 +469,65 @@ func (ps *allowListSockets) remove(name string) {
 	ps.mutex.Lock()
 	p, ok := ps.byName[name]
 	delete(ps.byName, name)
+	base := ps.base
 	ps.mutex.Unlock()
 	if !ok {
 		return
 	}
 	p.close()
+	if base != "" {
+		_ = os.Remove(ownerFile(base, name)) // nobody owns the directory any more
+	}
 	slog.Info("allowlist socket removed", "container", name)
 }
 
+// close stops the server right away, for example because the container is gone.
 func (p *allowListSocket) close() {
 	_ = p.srv.Close()
-	// remove the file only if it is still the one we created
+	p.removeFile()
+}
+
+// shutdown stops accepting connections and lets running requests finish until ctx ends,
+// then closes whatever is left.
+func (p *allowListSocket) shutdown(ctx context.Context) {
+	if err := p.srv.Shutdown(ctx); err != nil {
+		_ = p.srv.Close()
+	}
+	p.removeFile()
+}
+
+// removeFile removes the socket file only if it is still the one we created.
+func (p *allowListSocket) removeFile() {
 	if fi, err := os.Lstat(p.path); err == nil && os.SameFile(fi, p.info) {
 		_ = os.Remove(p.path)
 	}
 }
 
-// shutdown closes all sockets.
+// shutdown closes all sockets right away.
 func (ps *allowListSockets) shutdown() {
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel() // no grace time
+	ps.shutdownGracefully(ctx)
+}
+
+// shutdownGracefully closes all sockets. Running requests may finish until ctx ends, like on the
+// main server. The directories and the records of their owners stay, so that consumers keep
+// working after socket-proxy has restarted.
+func (ps *allowListSockets) shutdownGracefully(ctx context.Context) {
 	ps.mutex.Lock()
 	ps.stopped = true
 	all := ps.byName
 	ps.byName = make(map[string]*allowListSocket)
 	ps.mutex.Unlock()
+	var wg sync.WaitGroup
 	for _, p := range all {
-		p.close()
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			p.shutdown(ctx)
+		}()
 	}
+	wg.Wait()
 }
 
 func shortID(id string) string {
