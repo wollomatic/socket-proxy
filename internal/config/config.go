@@ -49,6 +49,7 @@ type Config struct {
 	ProxySocketEndpoint         string
 	ProxySocketEndpointFileMode os.FileMode
 	ProxyContainerName          string
+	AllowListSocketDir          string // directory for per-container unix sockets (empty = disabled)
 }
 
 type AllowList struct {
@@ -102,6 +103,7 @@ func InitConfig() (*Config, error) {
 		defaultWatchdogIntervalValue            = defaultWatchdogInterval
 		defaultProxySocketEndpointValue         = defaultProxySocketEndpoint
 		defaultProxySocketEndpointFileModeValue = defaultProxySocketEndpointFileMode
+		defaultAllowListSocketDirValue          = ""
 		defaultAllowBindMountFromValue          = defaultAllowBindMountFrom
 		defaultDockerLabelPrefixValue           = defaultDockerLabelPrefix
 		defaultProxyContainerNameValue          = defaultProxyContainerName
@@ -166,6 +168,9 @@ func InitConfig() (*Config, error) {
 	if val, ok := os.LookupEnv("SP_PROXYCONTAINERNAME"); ok && val != "" {
 		defaultProxyContainerNameValue = val
 	}
+	if val, ok := os.LookupEnv("SP_ALLOWLISTSOCKETDIR"); ok && val != "" {
+		defaultAllowListSocketDirValue = val
+	}
 
 	methodAllowLists := newMethodRegexes()
 
@@ -194,6 +199,7 @@ func InitConfig() (*Config, error) {
 	flag.UintVar(&endpointFileMode, "proxysocketendpointfilemode", defaultProxySocketEndpointFileModeValue, "set the file mode of the unix socket endpoint")
 	flag.StringVar(&allowBindMountFromString, "allowbindmountfrom", defaultAllowBindMountFromValue, "allowed directories for bind mounts (comma-separated)")
 	flag.StringVar(&dockerLabelPrefix, "dockerlabelprefix", defaultDockerLabelPrefixValue, "prefix before .allow. in Docker container allowlist labels")
+	flag.StringVar(&cfg.AllowListSocketDir, "allowlistsocketdir", defaultAllowListSocketDirValue, "directory in which a unix socket per labelled container is created (requires -proxysocketendpoint)")
 	flag.StringVar(&cfg.ProxyContainerName, "proxycontainername", defaultProxyContainerNameValue, "socket-proxy Docker container name")
 	for i := range methodAllowLists {
 		flag.Var(&methodAllowLists[i].regexStrings, "allow"+methodAllowLists[i].method, "regex for "+methodAllowLists[i].method+" requests (not set means method is not allowed)")
@@ -259,6 +265,16 @@ func InitConfig() (*Config, error) {
 		return nil, errors.New("file mode has to be between 0 and 0o777")
 	}
 	cfg.ProxySocketEndpointFileMode = os.FileMode(uint32(endpointFileMode))
+
+	if cfg.AllowListSocketDir != "" {
+		if cfg.ProxySocketEndpoint == "" {
+			return nil, errors.New("allowlistsocketdir requires proxysocketendpoint (unix socket mode)")
+		}
+		if !filepath.IsAbs(cfg.AllowListSocketDir) {
+			return nil, fmt.Errorf("allowlistsocketdir must be an absolute path: %q", cfg.AllowListSocketDir)
+		}
+		cfg.AllowListSocketDir = filepath.Clean(cfg.AllowListSocketDir)
+	}
 
 	// compile regexes for default allowed requests
 	cfg.AllowLists.Default.AllowedRequests = make(map[string][]*regexp.Regexp)

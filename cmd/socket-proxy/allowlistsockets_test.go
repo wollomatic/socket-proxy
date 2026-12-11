@@ -1,0 +1,741 @@
+package main
+
+import (
+	"context"
+	"encoding/json"
+	"io"
+	"net"
+	"net/http"
+	"net/http/httptest"
+	"net/http/httputil"
+	"net/url"
+	"os"
+	"path/filepath"
+	"regexp"
+	"strconv"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/wollomatic/socket-proxy/internal/config"
+	"github.com/wollomatic/socket-proxy/internal/docker/api/types/container"
+	"github.com/wollomatic/socket-proxy/internal/docker/api/types/events"
+	"github.com/wollomatic/socket-proxy/internal/docker/client"
+)
+
+func allowGET(id, name, rx string) config.AllowList {
+	return config.AllowList{
+		ID:              id,
+		ContainerName:   name,
+		AllowedRequests: map[string][]*regexp.Regexp{http.MethodGet: {regexp.MustCompile("^" + rx + "$")}},
+	}
+}
+
+func unixClient(path string) *http.Client {
+	return &http.Client{Transport: &http.Transport{
+		DialContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
+			return (&net.Dialer{}).DialContext(ctx, "unix", path)
+		},
+	}}
+}
+
+func status(t *testing.T, c *http.Client, path string) int {
+	t.Helper()
+	resp, err := c.Get("http://x" + path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	_, _ = io.Copy(io.Discard, resp.Body)
+	return resp.StatusCode
+}
+
+func TestAllowListSockets(t *testing.T) {
+	tmp := t.TempDir()
+	dockerSock := filepath.Join(tmp, "docker.sock")
+	l, err := net.Listen("unix", dockerSock)
+	if err != nil {
+		t.Fatal(err)
+	}
+	backend := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { _, _ = w.Write([]byte("ok")) }))
+	backend.Listener = l
+	backend.Start()
+	t.Cleanup(backend.Close)
+
+	prevCfg, prevProxy := cfg, socketProxy
+	t.Cleanup(func() { cfg, socketProxy = prevCfg, prevProxy })
+	cfg = &config.Config{SocketPath: dockerSock}
+	dummy, _ := url.Parse("http://localhost")
+	socketProxy = httputil.NewSingleHostReverseProxy(dummy)
+	tr := &http.Transport{DialContext: func(context.Context, string, string) (net.Conn, error) { return net.Dial("unix", dockerSock) }}
+	socketProxy.Transport = tr
+	t.Cleanup(tr.CloseIdleConnections)
+
+	dir := filepath.Join(tmp, "sockets")
+	ps := testAllowListSockets(dir, dockerSock, nil)
+	t.Cleanup(ps.shutdown)
+
+	if err := ps.ensure(allowGET("id-a", "traefik", "/containers/json")); err != nil {
+		t.Fatal(err)
+	}
+	if err := ps.ensure(allowGET("id-b", "dozzle", "/info")); err != nil {
+		t.Fatal(err)
+	}
+	a := unixClient(filepath.Join(dir, "traefik", "docker.sock"))
+	b := unixClient(filepath.Join(dir, "dozzle", "docker.sock"))
+
+	// each socket only serves its own container's allowlist
+	if got := status(t, a, "/containers/json"); got != 200 {
+		t.Errorf("traefik /containers/json = %d, want 200", got)
+	}
+	if got := status(t, a, "/info"); got != 403 {
+		t.Errorf("traefik /info = %d, want 403", got)
+	}
+	if got := status(t, b, "/info"); got != 200 {
+		t.Errorf("dozzle /info = %d, want 200", got)
+	}
+	if got := status(t, b, "/containers/json"); got != 403 {
+		t.Errorf("dozzle /containers/json = %d, want 403", got)
+	}
+
+	// a label change (container recreated with the same name) takes effect on the same socket
+	if err := ps.ensure(allowGET("id-a2", "traefik", "/info")); err != nil {
+		t.Fatal(err)
+	}
+	if got := status(t, a, "/info"); got != 200 {
+		t.Errorf("traefik /info after update = %d, want 200", got)
+	}
+	if got := status(t, a, "/containers/json"); got != 403 {
+		t.Errorf("traefik /containers/json after update = %d, want 403", got)
+	}
+
+	// destroying the container removes the socket
+	ps.removeByID("id-a2")
+	if _, err := os.Lstat(filepath.Join(dir, "traefik", "docker.sock")); !os.IsNotExist(err) {
+		t.Errorf("socket should be removed, got err=%v", err)
+	}
+	if got := status(t, b, "/info"); got != 200 {
+		t.Errorf("dozzle unaffected by removal of traefik, got %d", got)
+	}
+}
+
+func TestAllowListSocketsRejectsUnsafeNames(t *testing.T) {
+	ps := testAllowListSockets(filepath.Join(t.TempDir(), "p"), "/nonexistent", nil)
+	t.Cleanup(ps.shutdown)
+	for _, name := range []string{"..", "../x", "a/b", ".hidden", "", "x"} {
+		if err := ps.ensure(allowGET("id", name, "/info")); err == nil {
+			t.Errorf("name %q should be rejected", name)
+		}
+	}
+}
+
+func TestAllowListSocketDoesNotRemoveReplacedSocket(t *testing.T) {
+	tmp := t.TempDir()
+	ps := testAllowListSockets(filepath.Join(tmp, "p"), "/nonexistent", nil)
+	if err := ps.ensure(allowGET("id", "svc1", "/info")); err != nil {
+		t.Fatal(err)
+	}
+	path := filepath.Join(tmp, "p", "svc1", "docker.sock")
+	// someone else (e.g. a newer proxy instance) replaces the socket file
+	if err := os.Remove(path); err != nil {
+		t.Fatal(err)
+	}
+	l, err := net.Listen("unix", path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	l.(*net.UnixListener).SetUnlinkOnClose(false)
+	defer l.Close()
+	ps.shutdown()
+	if _, err := os.Lstat(path); err != nil {
+		t.Errorf("foreign socket must not be removed: %v", err)
+	}
+}
+
+func TestAllowListSocketsRejectsTooLongPath(t *testing.T) {
+	ps := testAllowListSockets("/tmp/"+strings.Repeat("d", 100), "/nonexistent", nil)
+	t.Cleanup(ps.shutdown)
+	if err := ps.ensure(allowGET("id", "svc1", "/info")); err == nil {
+		t.Error("overlong socket path should be rejected with an error")
+	}
+}
+
+// A labelled container that allows POST /containers/create but sets no bindmountfrom label
+// must still be bound by the global -allowbindmountfrom restriction.
+func TestAllowListSocketInheritsGlobalBindMountRestriction(t *testing.T) {
+	tmp := t.TempDir()
+	dockerSock := filepath.Join(tmp, "docker.sock")
+	l, err := net.Listen("unix", dockerSock)
+	if err != nil {
+		t.Fatal(err)
+	}
+	backend := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { _, _ = w.Write([]byte("created")) }))
+	backend.Listener = l
+	backend.Start()
+	t.Cleanup(backend.Close)
+
+	prevCfg, prevProxy := cfg, socketProxy
+	t.Cleanup(func() { cfg, socketProxy = prevCfg, prevProxy })
+	cfg = &config.Config{SocketPath: dockerSock}
+	dummy, _ := url.Parse("http://localhost")
+	socketProxy = httputil.NewSingleHostReverseProxy(dummy)
+	tr := &http.Transport{DialContext: func(context.Context, string, string) (net.Conn, error) { return net.Dial("unix", dockerSock) }}
+	socketProxy.Transport = tr
+	t.Cleanup(tr.CloseIdleConnections)
+
+	dir := filepath.Join(tmp, "p")
+	ps := testAllowListSockets(dir, dockerSock, []string{"/srv/data"})
+	t.Cleanup(ps.shutdown)
+	al := config.AllowList{ID: "id", ContainerName: "ci", AllowedRequests: map[string][]*regexp.Regexp{
+		http.MethodPost: {regexp.MustCompile(`^/containers/create$`)},
+	}}
+	if err := ps.ensure(al); err != nil {
+		t.Fatal(err)
+	}
+	c := unixClient(filepath.Join(dir, "ci", "docker.sock"))
+	post := func(body string) int {
+		resp, err := c.Post("http://x/containers/create", "application/json", strings.NewReader(body))
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer resp.Body.Close()
+		return resp.StatusCode
+	}
+	if got := post(`{"HostConfig":{"Binds":["/:/host"]}}`); got != 403 {
+		t.Errorf("bind of / must be blocked by the global restriction, got %d", got)
+	}
+	if got := post(`{"HostConfig":{"Binds":["/srv/data/x:/d"]}}`); got != 200 {
+		t.Errorf("bind inside the allowed directory should pass, got %d", got)
+	}
+}
+
+func TestAllowListSocketsRefuseUnsafeDirectories(t *testing.T) {
+	tmp := t.TempDir()
+
+	// base directory writable by others
+	open := filepath.Join(tmp, "open")
+	if err := os.Mkdir(open, 0o777); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(open, 0o777); err != nil {
+		t.Fatal(err)
+	}
+	ps := testAllowListSockets(open, "/nonexistent", nil)
+	t.Cleanup(ps.shutdown)
+	if err := ps.ensure(allowGET("id", "svc1", "/info")); err == nil {
+		t.Error("group/world-writable base directory must be refused")
+	}
+
+	// a symlink planted in place of a container directory
+	base := filepath.Join(tmp, "base")
+	if err := os.Mkdir(base, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	elsewhere := filepath.Join(tmp, "elsewhere")
+	if err := os.Mkdir(elsewhere, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(elsewhere, filepath.Join(base, "svc1")); err != nil {
+		t.Fatal(err)
+	}
+	ps2 := testAllowListSockets(base, "/nonexistent", nil)
+	t.Cleanup(ps2.shutdown)
+	if err := ps2.ensure(allowGET("id", "svc1", "/info")); err == nil {
+		t.Error("symlinked container directory must be refused")
+	}
+	if _, err := os.Lstat(filepath.Join(elsewhere, "docker.sock")); err == nil {
+		t.Error("no socket may be created through the symlink")
+	}
+}
+
+// fakeDaemon serves just enough of the Docker API: ping, container list and an event stream.
+type fakeDaemon struct {
+	t          *testing.T
+	sock       string
+	mu         sync.Mutex
+	containers string
+	eventConns int
+	endFirst   bool // end the first event stream right away, to simulate a broken connection
+	events     chan events.Message
+}
+
+func newFakeDaemon(t *testing.T, containers string) *fakeDaemon {
+	t.Helper()
+	d := &fakeDaemon{t: t, containers: containers, events: make(chan events.Message, 16), sock: filepath.Join(t.TempDir(), "fake.sock")}
+	l, err := net.Listen("unix", d.sock)
+	if err != nil {
+		t.Fatal(err)
+	}
+	srv := httptest.NewUnstartedServer(http.HandlerFunc(d.serve))
+	srv.Listener = l
+	srv.Start()
+	t.Cleanup(srv.Close)
+	return d
+}
+
+func (d *fakeDaemon) serve(w http.ResponseWriter, r *http.Request) {
+	switch {
+	case strings.HasSuffix(r.URL.Path, "/_ping"):
+		w.Header().Set("Api-Version", "1.50")
+		_, _ = w.Write([]byte("OK"))
+	case strings.HasSuffix(r.URL.Path, "/containers/json"):
+		if r.URL.Query().Get("all") != "1" {
+			d.t.Errorf("stopped containers must be listed too (all=1), got %q", r.URL.RawQuery)
+		}
+		w.Header().Set("Content-Type", "application/json")
+		d.mu.Lock()
+		list := d.containers
+		d.mu.Unlock()
+		_, _ = w.Write([]byte(list))
+	case strings.HasSuffix(r.URL.Path, "/events"):
+		d.mu.Lock()
+		d.eventConns++
+		first := d.eventConns == 1
+		d.mu.Unlock()
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusOK)
+		w.(http.Flusher).Flush()
+		if first && d.endFirst {
+			return
+		}
+		for {
+			select {
+			case ev := <-d.events:
+				_ = json.NewEncoder(w).Encode(ev)
+				w.(http.Flusher).Flush()
+			case <-r.Context().Done():
+				return
+			}
+		}
+	default:
+		http.NotFound(w, r)
+	}
+}
+
+func (d *fakeDaemon) setContainers(list string) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	d.containers = list
+}
+
+func (d *fakeDaemon) emit(action events.Action, id string) {
+	d.events <- events.Message{Type: "container", Action: action, Actor: events.Actor{ID: id}}
+}
+
+func (d *fakeDaemon) connections() int {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	return d.eventConns
+}
+
+func (d *fakeDaemon) client() *client.Client {
+	d.t.Helper()
+	c, err := client.NewClientWithOpts(client.WithHost("unix://"+d.sock), client.WithAPIVersionNegotiation())
+	if err != nil {
+		d.t.Fatal(err)
+	}
+	d.t.Cleanup(func() { _ = c.Close() })
+	return c
+}
+
+func fakeDocker(t *testing.T, containers string) (*client.Client, string) {
+	t.Helper()
+	d := newFakeDaemon(t, containers)
+	return d.client(), d.sock
+}
+
+// waitFor polls until cond is true, because sockets are created and removed in the background.
+func waitFor(t *testing.T, what string, cond func() bool) {
+	t.Helper()
+	deadline := time.Now().Add(5 * time.Second)
+	for !cond() {
+		if time.Now().After(deadline) {
+			t.Fatalf("timed out waiting for: %s", what)
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+}
+
+func socketExists(base, name string) bool {
+	fi, err := os.Lstat(filepath.Join(base, name, allowListSocketName))
+	return err == nil && fi.Mode()&os.ModeSocket != 0
+}
+
+func TestReconcileAndSyncFailClosed(t *testing.T) {
+	const list = `[
+	 {"Id":"aaaa1111aaaa1111","Names":["/web"],"Labels":{"socket-proxy.allow.get":"/info"}},
+	 {"Id":"bbbb2222bbbb2222","Names":["/bad"],"Labels":{"socket-proxy.allow.get":"("}},
+	 {"Id":"cccc3333cccc3333","Names":["/plain"],"Labels":{"unrelated":"x"}}
+	]`
+	dc, _ := fakeDocker(t, list)
+	base := filepath.Join(t.TempDir(), "p")
+	ps := testAllowListSockets(base, "/unused", nil)
+	t.Cleanup(ps.shutdown)
+
+	// a socket for a container that no longer exists must be removed by reconcile
+	if err := ps.ensure(allowGET("gone-id", "gone", "/info")); err != nil {
+		t.Fatal(err)
+	}
+	if err := ps.reconcile(context.Background(), dc); err != nil {
+		t.Fatal(err)
+	}
+	has := func(name string) bool {
+		_, err := os.Lstat(filepath.Join(base, name, "docker.sock"))
+		return err == nil
+	}
+	if !has("web") {
+		t.Error("labelled container must get a socket")
+	}
+	if has("bad") {
+		t.Error("container with invalid labels must not get a socket")
+	}
+	if has("plain") {
+		t.Error("container without allow labels must not get a socket")
+	}
+	if has("gone") {
+		t.Error("socket of a vanished container must be removed")
+	}
+
+	// a container whose labels turn invalid loses its socket (fail closed)
+	if err := ps.ensure(allowGET("bbbb2222bbbb2222", "bad", "/info")); err != nil {
+		t.Fatal(err)
+	}
+	if err := ps.syncContainer(context.Background(), dc, "bbbb2222bbbb2222"); err == nil {
+		t.Error("invalid labels should be reported")
+	}
+	if has("bad") {
+		t.Error("socket must be removed when labels are invalid")
+	}
+}
+
+func TestContainerAllowListFromLabels(t *testing.T) {
+	_, ok, err := config.ContainerAllowList(container.Summary{ID: "x", Names: []string{"/n"}, Labels: map[string]string{"foo": "bar"}})
+	if err != nil || ok {
+		t.Errorf("no allow labels: ok=%v err=%v, want ok=false", ok, err)
+	}
+	al, ok, err := config.ContainerAllowList(container.Summary{ID: "x", Names: []string{"/n"}, Labels: map[string]string{"socket-proxy.allow.get": "/info"}})
+	if err != nil || !ok || al.ContainerName != "n" || len(al.AllowedRequests[http.MethodGet]) != 1 {
+		t.Errorf("unexpected result: %+v ok=%v err=%v", al, ok, err)
+	}
+	if _, _, err := config.ContainerAllowList(container.Summary{ID: "x", Labels: map[string]string{"socket-proxy.allow.get": "("}}); err == nil {
+		t.Error("invalid regex must be an error")
+	}
+}
+
+// testAllowListSockets builds an allowListSockets the way main does, from a Config.
+func testAllowListSockets(dir, dockerSocket string, defaultBindMounts []string) *allowListSockets {
+	return newAllowListSockets(&config.Config{
+		AllowListSocketDir:          dir,
+		ProxySocketEndpointFileMode: 0o600,
+		SocketPath:                  dockerSocket,
+		AllowLists:                  &config.AllowListRegistry{Default: config.AllowList{AllowedBindMounts: defaultBindMounts}},
+	})
+}
+
+func containerJSON(id, name, label string) string {
+	return `{"Id":"` + id + `","Names":["/` + name + `"],"Labels":{"socket-proxy.allow.get":"` + label + `"}}`
+}
+
+// A new container that takes over a name must not inherit the socket, or give its allowlist to
+// the previous container, which may still have the old directory mounted.
+func TestEnsureNameTakeoverCutsOffOldDirectory(t *testing.T) {
+	if _, err := os.Stat("/proc/self/fd"); err != nil {
+		t.Skip("needs /proc to reach a deleted directory through an open descriptor")
+	}
+	base := filepath.Join(t.TempDir(), "p")
+	ps := testAllowListSockets(base, "/nonexistent", nil)
+	t.Cleanup(ps.shutdown)
+
+	if err := ps.ensure(allowGET("old-id", "svc", "/containers/json")); err != nil {
+		t.Fatal(err)
+	}
+	dir := filepath.Join(base, "svc")
+	oldInfo, err := os.Stat(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	mounted, err := os.Open(dir) // stands in for the old container's bind mount, which follows the directory
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer mounted.Close()
+
+	if err := ps.ensure(allowGET("new-id", "svc", "/info")); err != nil {
+		t.Fatal(err)
+	}
+	newInfo, err := os.Stat(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if os.SameFile(oldInfo, newInfo) {
+		t.Error("the new container must get a new directory, not the old one")
+	}
+	viaOldMount := filepath.Join("/proc/self/fd", strconv.Itoa(int(mounted.Fd())), allowListSocketName)
+	if _, err := os.Lstat(viaOldMount); err == nil {
+		t.Error("the new socket must not be reachable through the old directory")
+	}
+	if !socketExists(base, "svc") {
+		t.Error("the new container must have a socket")
+	}
+
+	// the new socket serves only the new allowlist, and the old ID has no say any more
+	c := unixClient(filepath.Join(base, "svc", allowListSocketName))
+	if got := status(t, c, "/containers/json"); got != http.StatusForbidden {
+		t.Errorf("old allowlist leaked to the new container: /containers/json = %d, want 403", got)
+	}
+	ps.removeByID("old-id")
+	if !socketExists(base, "svc") {
+		t.Error("destroying the old container must not remove the new container's socket")
+	}
+	ps.removeByID("new-id")
+	if socketExists(base, "svc") {
+		t.Error("destroying the new container must remove its socket")
+	}
+}
+
+func TestEnsureCreatesSocketPrivately(t *testing.T) {
+	base := filepath.Join(t.TempDir(), "p")
+	ps := testAllowListSockets(base, "/nonexistent", nil)
+	ps.fileMode = 0o640
+	t.Cleanup(ps.shutdown)
+
+	// a stale socket from a previous run is replaced
+	stale := filepath.Join(base, "svc", allowListSocketName)
+	if err := os.MkdirAll(filepath.Dir(stale), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	l, err := net.Listen("unix", stale)
+	if err != nil {
+		t.Fatal(err)
+	}
+	l.(*net.UnixListener).SetUnlinkOnClose(false)
+	_ = l.Close()
+
+	if err := ps.ensure(allowGET("id", "svc", "/info")); err != nil {
+		t.Fatal(err)
+	}
+	fi, err := os.Lstat(stale)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if fi.Mode()&os.ModeSocket == 0 || fi.Mode().Perm() != 0o640 {
+		t.Errorf("socket mode = %v, want a socket with 0640", fi.Mode())
+	}
+	if !os.SameFile(fi, ps.byName["svc"].info) {
+		t.Error("the tracked identity must be the socket that is now in place")
+	}
+	if got := status(t, unixClient(stale), "/nothing"); got != http.StatusForbidden {
+		t.Errorf("socket must serve requests, got %d", got)
+	}
+
+	// the private temporary directory is gone again
+	entries, err := os.ReadDir(base)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(entries) != 1 || entries[0].Name() != "svc" {
+		t.Errorf("only the container directory may be left in the base directory, got %v", entries)
+	}
+}
+
+// A symlink planted at the socket path must not be followed: its target stays untouched.
+func TestEnsureRefusesSymlinkAtSocketPath(t *testing.T) {
+	tmp := t.TempDir()
+	base := filepath.Join(tmp, "p")
+	ps := testAllowListSockets(base, "/nonexistent", nil)
+	t.Cleanup(ps.shutdown)
+
+	decoy := filepath.Join(tmp, "decoy")
+	if err := os.WriteFile(decoy, []byte("x"), 0o644); err != nil { // #nosec G306 -- test fixture
+		t.Fatal(err)
+	}
+	if err := os.Chmod(decoy, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Join(base, "svc"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(decoy, filepath.Join(base, "svc", allowListSocketName)); err != nil {
+		t.Fatal(err)
+	}
+	if err := ps.ensure(allowGET("id", "svc", "/info")); err == nil {
+		t.Error("a symlink at the socket path must be refused")
+	}
+	if fi, err := os.Stat(decoy); err != nil || fi.Mode().Perm() != 0o644 {
+		t.Errorf("the symlink target must not be touched: %v %v", fi, err)
+	}
+	if entries, _ := os.ReadDir(base); len(entries) != 1 {
+		t.Errorf("no temporary directory may be left behind, got %v", entries)
+	}
+}
+
+func TestCheckBaseDirOwnerAndParents(t *testing.T) {
+	tmp := t.TempDir()
+	mk := func(path string, mode os.FileMode) string {
+		t.Helper()
+		if err := os.MkdirAll(path, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Chmod(path, mode); err != nil { // bypass the umask
+			t.Fatal(err)
+		}
+		return path
+	}
+
+	// a parent that others can write to could be renamed away and replaced
+	open := mk(filepath.Join(tmp, "open"), 0o777)
+	ps := testAllowListSockets(filepath.Join(open, "base"), "/nonexistent", nil)
+	t.Cleanup(ps.shutdown)
+	if err := ps.ensure(allowGET("id", "svc", "/info")); err == nil || !strings.Contains(err.Error(), "writable by group or others") {
+		t.Errorf("writable parent directory must be refused, got %v", err)
+	}
+
+	// a sticky parent (like /tmp) is fine
+	sticky := mk(filepath.Join(tmp, "sticky"), 0o777|os.ModeSticky)
+	ps2 := testAllowListSockets(filepath.Join(sticky, "base"), "/nonexistent", nil)
+	t.Cleanup(ps2.shutdown)
+	if err := ps2.ensure(allowGET("id", "svc", "/info")); err != nil {
+		t.Errorf("sticky parent directory must be accepted: %v", err)
+	}
+
+	// a symlink to a safe directory is fine, the resolved path is checked
+	real := mk(filepath.Join(tmp, "real"), 0o755)
+	link := filepath.Join(tmp, "link")
+	if err := os.Symlink(real, link); err != nil {
+		t.Fatal(err)
+	}
+	ps3 := testAllowListSockets(link, "/nonexistent", nil)
+	t.Cleanup(ps3.shutdown)
+	if err := ps3.ensure(allowGET("id", "svc", "/info")); err != nil {
+		t.Errorf("symlinked base directory to a safe directory must be accepted: %v", err)
+	}
+
+	// a directory that belongs to someone else is refused even if it is not writable
+	if os.Geteuid() == 0 {
+		t.Skip("running as root: / belongs to us")
+	}
+	ps4 := testAllowListSockets("/", "/nonexistent", nil)
+	t.Cleanup(ps4.shutdown)
+	if err := ps4.ensure(allowGET("id", "svc", "/info")); err == nil || !strings.Contains(err.Error(), "owned by uid") {
+		t.Errorf("directory owned by another user must be refused, got %v", err)
+	}
+}
+
+// The event loop is what keeps sockets in sync with Docker while it runs.
+func TestRunOnceFollowsDockerEvents(t *testing.T) {
+	d := newFakeDaemon(t, "["+containerJSON("aaaa1111aaaa1111", "web", "/info")+"]")
+	base := filepath.Join(t.TempDir(), "p")
+	ps := testAllowListSockets(base, d.sock, nil)
+	t.Cleanup(ps.shutdown)
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	done := make(chan error, 1)
+	go func() { done <- ps.runOnce(ctx) }()
+
+	waitFor(t, "socket of the container that already existed", func() bool { return socketExists(base, "web") })
+
+	// a container that starts later gets a socket
+	d.setContainers("[" + containerJSON("aaaa1111aaaa1111", "web", "/info") + "," + containerJSON("bbbb2222bbbb2222", "api", "/version") + "]")
+	d.emit(events.ActionStart, "bbbb2222bbbb2222")
+	waitFor(t, "socket of the new container", func() bool { return socketExists(base, "api") })
+
+	// an event about a container without labels creates nothing
+	d.setContainers(`[{"Id":"cccc3333cccc3333","Names":["/plain"],"Labels":{}}]`)
+	d.emit(events.ActionCreate, "cccc3333cccc3333")
+	d.emit(events.ActionDestroy, "aaaa1111aaaa1111")
+	waitFor(t, "socket of a destroyed container to be removed", func() bool { return !socketExists(base, "web") })
+	if socketExists(base, "plain") {
+		t.Error("a container without allow labels must not get a socket")
+	}
+	if !socketExists(base, "api") {
+		t.Error("destroying one container must not affect the others")
+	}
+
+	cancel()
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Errorf("runOnce should end cleanly when its context is cancelled, got %v", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("runOnce did not stop after the context was cancelled")
+	}
+}
+
+// If the connection to Docker breaks, run reconnects and brings the sockets back in line
+// with the containers that exist now, including removing the ones that vanished meanwhile.
+func TestRunReconnectsAndReconciles(t *testing.T) {
+	d := newFakeDaemon(t, "["+containerJSON("aaaa1111aaaa1111", "web", "/info")+"]")
+	d.endFirst = true
+	base := filepath.Join(t.TempDir(), "p")
+	ps := testAllowListSockets(base, d.sock, nil)
+	ps.retryInterval = 5 * time.Millisecond
+	t.Cleanup(ps.shutdown)
+
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan struct{})
+	go func() { ps.run(ctx); close(done) }()
+
+	waitFor(t, "initial socket", func() bool { return socketExists(base, "web") })
+	d.setContainers("[]") // the container disappears while the event stream is down
+	waitFor(t, "reconnect", func() bool { return d.connections() >= 2 })
+	waitFor(t, "socket of the vanished container to be removed after reconnecting", func() bool { return !socketExists(base, "web") })
+
+	cancel()
+	select {
+	case <-done:
+	case <-time.After(5 * time.Second):
+		t.Fatal("run did not stop after the context was cancelled")
+	}
+}
+
+func TestEnsureRefusesAfterShutdown(t *testing.T) {
+	base := filepath.Join(t.TempDir(), "p")
+	ps := testAllowListSockets(base, "/nonexistent", nil)
+	if err := ps.ensure(allowGET("id", "svc", "/info")); err != nil {
+		t.Fatal(err)
+	}
+	ps.shutdown()
+	if socketExists(base, "svc") {
+		t.Error("shutdown must remove the sockets")
+	}
+	if err := ps.ensure(allowGET("id2", "other", "/info")); err == nil {
+		t.Error("no socket may be created after shutdown")
+	}
+	if socketExists(base, "other") {
+		t.Error("a socket was created after shutdown")
+	}
+}
+
+// The same container seen again (for example on a restart event) keeps its socket and
+// directory, and its allowlist is refreshed in place.
+func TestEnsureSameContainerKeepsSocket(t *testing.T) {
+	base := filepath.Join(t.TempDir(), "p")
+	ps := testAllowListSockets(base, "/nonexistent", nil)
+	t.Cleanup(ps.shutdown)
+
+	if err := ps.ensure(allowGET("id", "svc", "/info")); err != nil {
+		t.Fatal(err)
+	}
+	path := filepath.Join(base, "svc", allowListSocketName)
+	before, err := os.Lstat(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := ps.ensure(allowGET("id", "svc", "/version")); err != nil {
+		t.Fatal(err)
+	}
+	after, err := os.Lstat(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !os.SameFile(before, after) {
+		t.Error("the same container must keep its socket")
+	}
+	c := unixClient(path)
+	if got := status(t, c, "/info"); got != http.StatusForbidden {
+		t.Errorf("refreshed allowlist must replace the old one: /info = %d, want 403", got)
+	}
+}

@@ -145,6 +145,16 @@ func main() {
 
 	slog.Info("socket-proxy running and listening...")
 
+	// start per-container unix sockets if configured
+	var allowListSocks *allowListSockets
+	if cfg.AllowListSocketDir != "" {
+		allowListSocks = newAllowListSockets(cfg)
+		allowListSocksCtx, allowListSocksCancel := context.WithCancel(context.Background())
+		defer allowListSocksCancel()
+		go allowListSocks.run(allowListSocksCtx)
+		slog.Info("per-container unix sockets enabled", "allowlistsocketdir", cfg.AllowListSocketDir)
+	}
+
 	// start the watchdog if configured
 	if cfg.WatchdogInterval > 0 {
 		go startSocketWatchdog(cfg.SocketPath, int64(cfg.WatchdogInterval), cfg.StopOnWatchdog, internalQuit) // #nosec G115 - we validated the integer size in config.go
@@ -171,6 +181,9 @@ func main() {
 	defer cancel()
 	if err := srv.Shutdown(ctx); err != nil {
 		slog.Warn("timeout stopping server", "error", err)
+	}
+	if allowListSocks != nil {
+		allowListSocks.shutdown()
 	}
 	slog.Info("shutdown finished - exiting", "exit code", exitCode)
 	os.Exit(exitCode)

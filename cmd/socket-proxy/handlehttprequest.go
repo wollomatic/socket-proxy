@@ -20,6 +20,12 @@ func handleHTTPRequest(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	serveWithAllowList(w, r, allowList)
+}
+
+// serveWithAllowList checks the request against the given allowlist and,
+// if allowed, sends it to the proxy.
+func serveWithAllowList(w http.ResponseWriter, r *http.Request, allowList config.AllowList) {
 	allowed, exists := allowList.AllowedRequests[r.Method]
 	if !exists { // method not in map -> not allowed
 		communicateBlockedRequest(w, r, "method not allowed", http.StatusMethodNotAllowed)

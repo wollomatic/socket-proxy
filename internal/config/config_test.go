@@ -6,6 +6,8 @@ import (
 	"os"
 	"strconv"
 	"testing"
+
+	"github.com/wollomatic/socket-proxy/internal/docker/api/types/container"
 )
 
 func resetFlagsForTest(t *testing.T, args []string) func() {
@@ -103,5 +105,65 @@ func TestInitConfig_WatchdogIntervalTooLarge(t *testing.T) {
 	_, err := InitConfig()
 	if err == nil {
 		t.Fatal("InitConfig() unexpectedly succeeded")
+	}
+}
+
+func TestInitConfig_AllowListSocketDir(t *testing.T) {
+	tests := []struct {
+		name    string
+		env     string
+		args    []string
+		want    string
+		wantErr bool
+	}{
+		{name: "not set means disabled", args: []string{"-proxysocketendpoint=/run/sp.sock"}, want: ""},
+		{name: "flag with unix socket mode", args: []string{"-proxysocketendpoint=/run/sp.sock", "-allowlistsocketdir=/run/sp"}, want: "/run/sp"},
+		{name: "path is cleaned", args: []string{"-proxysocketendpoint=/run/sp.sock", "-allowlistsocketdir=/run/x/../sp/"}, want: "/run/sp"},
+		{name: "env var", env: "/run/from-env", args: []string{"-proxysocketendpoint=/run/sp.sock"}, want: "/run/from-env"},
+		{name: "flag overrides env", env: "/run/from-env", args: []string{"-proxysocketendpoint=/run/sp.sock", "-allowlistsocketdir=/run/from-flag"}, want: "/run/from-flag"},
+		{name: "requires unix socket mode", args: []string{"-allowlistsocketdir=/run/sp"}, wantErr: true},
+		{name: "must be absolute", args: []string{"-proxysocketendpoint=/run/sp.sock", "-allowlistsocketdir=run/sp"}, wantErr: true},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			if tt.env != "" {
+				t.Setenv("SP_ALLOWLISTSOCKETDIR", tt.env)
+			}
+			restore := resetFlagsForTest(t, append([]string{"socket-proxy"}, tt.args...))
+			defer restore()
+
+			cfg, err := InitConfig()
+			if tt.wantErr {
+				if err == nil {
+					t.Fatalf("InitConfig() unexpectedly succeeded with AllowListSocketDir %q", cfg.AllowListSocketDir)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("InitConfig() error = %v", err)
+			}
+			if cfg.AllowListSocketDir != tt.want {
+				t.Errorf("AllowListSocketDir = %q, want %q", cfg.AllowListSocketDir, tt.want)
+			}
+		})
+	}
+}
+
+// A socket-proxy instance only builds allowlists from labels with its own -dockerlabelprefix.
+// This is what limits per-container sockets to the containers meant for this instance.
+func TestContainerAllowList_OnlyUsesOwnLabelPrefix(t *testing.T) {
+	restore := resetFlagsForTest(t, []string{"socket-proxy", "-dockerlabelprefix=traefik-socket-proxy"})
+	defer restore()
+	if _, err := InitConfig(); err != nil {
+		t.Fatalf("InitConfig() error = %v", err)
+	}
+
+	other := container.Summary{ID: "a", Names: []string{"/other"}, Labels: map[string]string{"socket-proxy.allow.get": "/info"}}
+	if _, ok, err := ContainerAllowList(other); err != nil || ok {
+		t.Errorf("labels of another prefix must be ignored: ok=%v err=%v", ok, err)
+	}
+	own := container.Summary{ID: "b", Names: []string{"/own"}, Labels: map[string]string{"traefik-socket-proxy.allow.get": "/info"}}
+	if al, ok, err := ContainerAllowList(own); err != nil || !ok || al.ContainerName != "own" {
+		t.Errorf("labels of our own prefix must be used: ok=%v err=%v al=%+v", ok, err, al)
 	}
 }
