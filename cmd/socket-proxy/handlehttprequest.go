@@ -48,7 +48,7 @@ func serveWithAllowList(w http.ResponseWriter, r *http.Request, allowList config
 
 	// check bind mount restrictions
 	if err := checkBindMountRestrictions(allowList.AllowedBindMounts, r); err != nil {
-		communicateBlockedRequest(w, r, "bind mount restriction: "+err.Error(), http.StatusForbidden)
+		communicateBlockedRequest(w, r, "bind mount restriction: "+err.Error(), mountCheckStatus(err))
 		return
 	}
 

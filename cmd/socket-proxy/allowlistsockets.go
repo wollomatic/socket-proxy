@@ -532,7 +532,9 @@ func (ps *allowListSockets) checkChain(start string) error {
 		if st.Uid != euid && st.Uid != 0 {
 			return fmt.Errorf("parent directory %s is owned by uid %d, who could replace %s", dir, st.Uid, ps.dir)
 		}
-		if fi.Mode().Perm()&0o022 != 0 && fi.Mode()&os.ModeSticky == 0 {
+		// the sticky exception is for parents like /tmp only: in the directory itself, others could
+		// create directories (and sockets) that we would then publish into
+		if fi.Mode().Perm()&0o022 != 0 && (first || fi.Mode()&os.ModeSticky == 0) {
 			return fmt.Errorf("%s is writable by group or others (mode %o); restrict it to the user running socket-proxy", dir, fi.Mode().Perm())
 		}
 		if dir == filepath.Dir(dir) {

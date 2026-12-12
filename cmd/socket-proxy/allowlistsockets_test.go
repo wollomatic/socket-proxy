@@ -662,6 +662,14 @@ func TestCheckBaseDirOwnerAndParents(t *testing.T) {
 		t.Errorf("sticky parent directory must be accepted: %v", err)
 	}
 
+	// but the socket directory itself must not be writable by others, sticky or not
+	stickyBase := mk(filepath.Join(sticky, "open-base"), 0o777|os.ModeSticky)
+	ps2b := testAllowListSockets(stickyBase, "/nonexistent", nil)
+	t.Cleanup(ps2b.shutdown)
+	if err := ps2b.ensure(allowGET("id", "svc", "/info")); err == nil || !strings.Contains(err.Error(), "writable by group or others") {
+		t.Errorf("a sticky world-writable socket directory must be refused, got %v", err)
+	}
+
 	// a symlink to a safe directory is fine, the resolved path is checked
 	real := mk(filepath.Join(tmp, "real"), 0o755)
 	link := filepath.Join(tmp, "link")
