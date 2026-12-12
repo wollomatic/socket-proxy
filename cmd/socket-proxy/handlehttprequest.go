@@ -36,6 +36,16 @@ func serveWithAllowList(w http.ResponseWriter, r *http.Request, allowList config
 		return
 	}
 
+	// Whatever the allowlist says, nobody may mount the socket directories: with a socket in hand,
+	// a client would be using somebody else's allowlist. Volumes of other containers are refused too,
+	// because they bring along that container's mount of its socket directory.
+	if socketMountGuard != nil {
+		if err := checkMountSources(r, socketMountGuard.check); err != nil {
+			communicateBlockedRequest(w, r, "bind mount restriction: "+err.Error(), http.StatusForbidden)
+			return
+		}
+	}
+
 	// check bind mount restrictions
 	if err := checkBindMountRestrictions(allowList.AllowedBindMounts, r); err != nil {
 		communicateBlockedRequest(w, r, "bind mount restriction: "+err.Error(), http.StatusForbidden)

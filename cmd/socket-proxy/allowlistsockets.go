@@ -112,6 +112,22 @@ func (ps *allowListSockets) validate() error {
 	return err
 }
 
+// resolvedDir is the socket directory with its symlinks resolved, once validate has succeeded.
+func (ps *allowListSockets) resolvedDir() string {
+	ps.mutex.Lock()
+	defer ps.mutex.Unlock()
+	return ps.base
+}
+
+// resolveFilePath resolves the symlinks in the directory of a file that may not be a link itself.
+func resolveFilePath(file string) string {
+	dir, err := filepath.EvalSymlinks(filepath.Dir(file))
+	if err != nil {
+		return file
+	}
+	return filepath.Join(dir, filepath.Base(file))
+}
+
 // run keeps the sockets in sync with Docker until ctx is cancelled.
 // If the Docker event stream breaks, it reconciles again after reconnecting.
 func (ps *allowListSockets) run(ctx context.Context) {

@@ -154,6 +154,10 @@ func main() {
 			slog.Error("allowlistsocketdir cannot be used", "error", err)
 			os.Exit(1)
 		}
+		socketMountGuard = newMountGuard(
+			[]string{cfg.AllowListSocketDir, allowListSocks.resolvedDir()},
+			[]string{cfg.ProxySocketEndpoint, resolveFilePath(cfg.ProxySocketEndpoint)},
+		)
 		var allowListSocksCtx context.Context
 		allowListSocksCtx, allowListSocksCancel = context.WithCancel(context.Background())
 		go allowListSocks.run(allowListSocksCtx)
