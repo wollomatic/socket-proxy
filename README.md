@@ -162,6 +162,7 @@ services:
 
   socket-proxy:
     image: docker.io/wollomatic/socket-proxy:1
+    user: "65534:<<your docker group id>>"                          # needed if the host's Docker socket is only accessible to root and the docker group
     command:
       - '-proxysocketendpoint=/run/socket-proxy-default/docker.sock' # the default socket, with the default allowlist
       - '-allowlistsocketdir=/run/socket-proxy'
@@ -172,6 +173,7 @@ services:
     network_mode: none
 
   traefik:
+    image: docker.io/traefik:v3
     command:
       - --providers.docker.endpoint=unix:///var/run/docker-proxy/docker.sock
     volumes:
@@ -187,6 +189,7 @@ The directory is mounted at a path of its own, so the application has to be poin
 
 Requirements and limits:
 
++ Before the first start, create the host directories that are mounted into socket-proxy (`/run/socket-proxy` and `/run/socket-proxy-default` in the example) and make them writable by the user socket-proxy runs as (and, as described below, not by anyone else). Otherwise Compose creates them as root, and socket-proxy (user `65534` in the official image) cannot create its sockets in them.
 + Create `<dir>/<container name>` before the consumer starts, owned by the user socket-proxy runs as. If it does not exist, Docker creates it as root when the consumer is created, and socket-proxy (user `65534` in the official image) cannot create the socket in it; it logs a warning.
 + `-allowlistsocketdir` must belong to the user socket-proxy runs as and must not be writable by group or others. The same applies to its parent directories (a sticky directory like `/tmp` is fine, and a parent may belong to root). The per-container directory must not be a symlink. socket-proxy refuses all of these, because otherwise someone else could replace the sockets.
 + The default socket (`-proxysocketendpoint`) must not be inside `-allowlistsocketdir`; socket-proxy refuses this, because a per-container socket or directory could then replace it. Use a separate directory, as in the example.
@@ -197,7 +200,7 @@ Requirements and limits:
 + Bind mount restrictions: a labelled container uses the `socket-proxy.allow.bindmountfrom` label if it has one, otherwise the global `-allowbindmountfrom`. With neither set, bind mounts are not restricted. Never allow a bind mount source that contains `-allowlistsocketdir` (for example `/run` when the directory is `/run/socket-proxy`): a client that may create containers could then mount another container's socket directory and use that container's allowlist.
 + Docker Swarm is not supported for per-container allowlists for now (the default allowlist works as usual).
 + A socket stays while its container exists (including when stopped) and is removed when the container is destroyed. Its directory stays, so the consumer keeps working when socket-proxy restarts. Container renames are not tracked. If a different container takes over a name whose previous owner still exists (for example after a rename), socket-proxy deletes the old socket and its directory and creates new ones, so the previous container loses access until it is recreated and cannot use the new container's allowlist. socket-proxy records the owner of each directory in `<dir>/.owner.<container name>`, so it also notices this when the name changed hands while socket-proxy was not running; if the previous owner has been destroyed, the directory is simply used again.
-+ A container that is already started when it takes over a name still has the old directory mounted, which is then deleted, and has to be restarted (socket-proxy logs a warning). Docker does not wait for socket-proxy, so when you replace a container that is still there under the same name, create the new container first, wait until its socket exists, and then start it.
++ A container that is already started when it takes over a name still has the old directory mounted, which is then deleted, and has to be restarted (socket-proxy logs a warning). Docker does not wait for socket-proxy, so when you replace a container that is still there under the same name, create the new container first, wait until its socket exists *in a new directory* (the old socket of the previous container is still there and accepts connections until socket-proxy has handled the create event, so an existing path proves nothing: the directory's inode, for example in `stat -c %i /run/socket-proxy/<name>`, has to differ from before), and then start it.
 + The socket path is limited to about 107 bytes, so keep the directory path short.
 
 #### Setting up the IP address or hostname allowlist

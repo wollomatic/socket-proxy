@@ -26,6 +26,17 @@ import (
 	"github.com/wollomatic/socket-proxy/internal/docker/client"
 )
 
+// Unix socket paths are limited to about 107 bytes. A long TMPDIR (nix-shell, macOS) together
+// with the names of the tests would exceed that, so use a short one.
+func TestMain(m *testing.M) {
+	if len(os.TempDir()) > 20 {
+		if fi, err := os.Stat("/tmp"); err == nil && fi.IsDir() {
+			_ = os.Setenv("TMPDIR", "/tmp") // t.TempDir removes what it creates
+		}
+	}
+	os.Exit(m.Run())
+}
+
 func allowGET(id, name, rx string) config.AllowList {
 	return config.AllowList{
 		ID:              id,
@@ -253,20 +264,21 @@ func TestAllowListSocketsRefuseUnsafeDirectories(t *testing.T) {
 
 // fakeDaemon serves just enough of the Docker API: ping, container list and an event stream.
 type fakeDaemon struct {
-	t          *testing.T
-	sock       string
-	mu         sync.Mutex
-	containers string
-	eventConns int
-	endFirst   bool // end the first event stream right away, to simulate a broken connection
-	events     chan events.Message
-	listStatus int // if set, the container list fails with this HTTP status
-	streams    int // event streams that are open right now
+	t            *testing.T
+	sock         string
+	mu           sync.Mutex
+	containers   string
+	eventConns   int
+	endFirst     bool // end the first event stream when releaseFirst is closed, to simulate a broken connection
+	releaseFirst chan struct{}
+	events       chan events.Message
+	listStatus   int // if set, the container list fails with this HTTP status
+	streams      int // event streams that are open right now
 }
 
 func newFakeDaemon(t *testing.T, containers string) *fakeDaemon {
 	t.Helper()
-	d := &fakeDaemon{t: t, containers: containers, events: make(chan events.Message, 16), sock: filepath.Join(t.TempDir(), "fake.sock")}
+	d := &fakeDaemon{t: t, containers: containers, events: make(chan events.Message, 16), releaseFirst: make(chan struct{}), sock: filepath.Join(t.TempDir(), "fake.sock")}
 	l, err := net.Listen("unix", d.sock)
 	if err != nil {
 		t.Fatal(err)
@@ -314,6 +326,10 @@ func (d *fakeDaemon) serve(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusOK)
 		w.(http.Flusher).Flush()
 		if first && d.endFirst {
+			select {
+			case <-d.releaseFirst:
+			case <-r.Context().Done():
+			}
 			return
 		}
 		for {
@@ -710,7 +726,9 @@ func TestRunReconnectsAndReconciles(t *testing.T) {
 	go func() { ps.run(ctx); close(done) }()
 
 	waitFor(t, "initial socket", func() bool { return socketExists(base, "web") })
-	d.setContainers("[]") // the container disappears while the event stream is down
+	// the container disappears, and only then does the event stream break
+	d.setContainers("[]")
+	close(d.releaseFirst)
 	waitFor(t, "reconnect", func() bool { return d.connections() >= 2 })
 	waitFor(t, "socket of the vanished container to be removed after reconnecting", func() bool { return !socketExists(base, "web") })
 
@@ -781,8 +799,15 @@ func TestRunOnceEndsEventStreamWhenListFails(t *testing.T) {
 	ps := testAllowListSockets(filepath.Join(t.TempDir(), "p"), d.sock, nil)
 	t.Cleanup(ps.shutdown)
 
-	if err := ps.runOnce(context.Background()); err == nil {
+	// a test-owned context that stays active: only runOnce itself may end the stream, and a
+	// failing test still releases the fake daemon's handler
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	if err := ps.runOnce(ctx); err == nil {
 		t.Fatal("runOnce should fail when the container list fails")
+	}
+	if d.connections() != 1 {
+		t.Fatalf("the event stream must have been opened before the list failed, connections = %d", d.connections())
 	}
 	waitFor(t, "the event stream to be closed again", func() bool { return d.openStreams() == 0 })
 }
@@ -841,9 +866,12 @@ func TestShutdownGraceTime(t *testing.T) {
 				t.Fatal(err)
 			}
 
+			reqCtx, cancelReq := context.WithCancel(context.Background())
+			defer cancelReq() // a failing assertion must not leave the request running
 			result := make(chan int, 1)
 			go func() {
-				resp, err := unixClient(filepath.Join(base, "svc", allowListSocketName)).Get("http://x/slow")
+				req, _ := http.NewRequestWithContext(reqCtx, http.MethodGet, "http://x/slow", nil)
+				resp, err := unixClient(filepath.Join(base, "svc", allowListSocketName)).Do(req)
 				if err != nil {
 					result <- 0
 					return
@@ -852,7 +880,13 @@ func TestShutdownGraceTime(t *testing.T) {
 				_, _ = io.Copy(io.Discard, resp.Body)
 				result <- resp.StatusCode
 			}()
-			<-started
+			select {
+			case <-started:
+			case got := <-result:
+				t.Fatalf("the request ended with %d before it reached the backend", got)
+			case <-time.After(5 * time.Second):
+				t.Fatal("the request did not reach the backend")
+			}
 
 			ctx, cancel := context.WithTimeout(context.Background(), tt.grace)
 			defer cancel()
@@ -872,8 +906,13 @@ func TestShutdownGraceTime(t *testing.T) {
 			case <-time.After(5 * time.Second):
 				t.Fatal("shutdown did not finish")
 			}
-			if got := <-result; got != tt.wantStatus {
-				t.Errorf("status of the running request = %d, want %d", got, tt.wantStatus)
+			select {
+			case got := <-result:
+				if got != tt.wantStatus {
+					t.Errorf("status of the running request = %d, want %d", got, tt.wantStatus)
+				}
+			case <-time.After(5 * time.Second):
+				t.Error("the running request neither finished nor was cut off")
 			}
 			if socketExists(base, "svc") {
 				t.Error("the socket must be removed after shutdown")
@@ -1172,5 +1211,95 @@ func TestEnsureTakeoverRetriesAfterFailedRemoval(t *testing.T) {
 	}
 	if err := ps.ensure(allowGET("b", "svc", "/version")); err != nil {
 		t.Fatalf("takeover must succeed once the directory can be removed: %v", err)
+	}
+}
+
+// A socket that could not be refreshed must not stay missing until Docker happens to send
+// another event: reconcile reports it so that run tries again.
+func TestReconcileReportsTransientFailures(t *testing.T) {
+	d := newFakeDaemon(t, "["+containerJSON("aaaa1111aaaa1111", "svc", "/info")+","+containerJSON("bbbb2222bbbb2222", "x", "/info")+"]")
+	base := filepath.Join(t.TempDir(), "p")
+	if err := os.MkdirAll(base, 0o777); err != nil { // writable by others: refused, but fixable
+		t.Fatal(err)
+	}
+	if err := os.Chmod(base, 0o777); err != nil {
+		t.Fatal(err)
+	}
+	ps := testAllowListSockets(base, d.sock, nil)
+	t.Cleanup(ps.shutdown)
+	err := ps.reconcile(context.Background(), d.client())
+	if err == nil || isPermanent(err) {
+		t.Fatalf("a refused directory is worth retrying, got %v", err)
+	}
+	if err := os.Chmod(base, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := ps.reconcile(context.Background(), d.client()); err != nil {
+		t.Fatal(err)
+	}
+	if !socketExists(base, "svc") {
+		t.Error("the socket must exist once the problem is fixed")
+	}
+}
+
+// A container name that cannot be a directory name will never work, so it is not retried.
+func TestReconcileDoesNotRetryPermanentFailures(t *testing.T) {
+	d := newFakeDaemon(t, `[{"Id":"aaaa1111aaaa1111","Names":["/a/b"],"Labels":{"socket-proxy.allow.get":"/info"}}]`)
+	ps := testAllowListSockets(filepath.Join(t.TempDir(), "p"), d.sock, nil)
+	t.Cleanup(ps.shutdown)
+	if err := ps.reconcile(context.Background(), d.client()); err != nil {
+		t.Fatalf("a permanent problem must not make reconcile fail: %v", err)
+	}
+}
+
+// If the socket file is removed behind our back, the next sighting of the container creates it again.
+func TestEnsureRecreatesVanishedSocket(t *testing.T) {
+	base := filepath.Join(t.TempDir(), "p")
+	ps := testAllowListSockets(base, "/nonexistent", nil)
+	t.Cleanup(ps.shutdown)
+	if err := ps.ensure(allowGET("id", "svc", "/info")); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Remove(filepath.Join(base, "svc", allowListSocketName)); err != nil {
+		t.Fatal(err)
+	}
+	if err := ps.ensure(allowGET("id", "svc", "/info")); err != nil {
+		t.Fatal(err)
+	}
+	c, err := net.Dial("unix", filepath.Join(base, "svc", allowListSocketName))
+	if err != nil {
+		t.Fatalf("the recreated socket must accept connections: %v", err)
+	}
+	_ = c.Close()
+}
+
+// A renamed and restarted container can have two sockets; destroying it removes both.
+func TestRemoveByIDRemovesEverySocketOfTheContainer(t *testing.T) {
+	base := filepath.Join(t.TempDir(), "p")
+	ps := testAllowListSockets(base, "/nonexistent", nil)
+	t.Cleanup(ps.shutdown)
+	for _, name := range []string{"old-name", "new-name"} {
+		if err := ps.ensure(allowGET("id", name, "/info")); err != nil {
+			t.Fatal(err)
+		}
+	}
+	ps.removeByID("id")
+	if socketExists(base, "old-name") || socketExists(base, "new-name") {
+		t.Error("every socket of the destroyed container must be removed")
+	}
+}
+
+func TestValidateRefusesUnsafeDirectory(t *testing.T) {
+	base := filepath.Join(t.TempDir(), "p")
+	if err := os.MkdirAll(base, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(base, 0o777); err != nil {
+		t.Fatal(err)
+	}
+	ps := testAllowListSockets(base, "/nonexistent", nil)
+	t.Cleanup(ps.shutdown)
+	if err := ps.validate(); err == nil {
+		t.Error("an unsafe directory must be refused at startup")
 	}
 }

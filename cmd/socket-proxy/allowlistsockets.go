@@ -34,6 +34,18 @@ const (
 // Docker's own rule for container names. It also makes the name safe to use as a directory name.
 var containerNameRegexp = regexp.MustCompile(`^[a-zA-Z0-9][a-zA-Z0-9_.-]+$`)
 
+// permanentError marks a problem that retrying cannot fix, such as a container name that cannot
+// be a directory name. Everything else (Docker not answering, a directory that is temporarily
+// unsafe or cannot be removed) is retried.
+type permanentError struct{ error }
+
+func (e permanentError) Unwrap() error { return e.error }
+
+func isPermanent(err error) bool {
+	var p permanentError
+	return errors.As(err, &p)
+}
+
 // allowListSocket is one unix socket that serves exactly one container's allowlist.
 // Identity is the socket path: a client can only use the socket it can reach in the filesystem.
 type allowListSocket struct {
@@ -86,6 +98,15 @@ func newAllowListSockets(cfg *config.Config) *allowListSockets {
 		retryInterval:     allowListSocketRetryInterval,
 		byName:            make(map[string]*allowListSocket),
 	}
+}
+
+// validate checks the socket directory once, so that a misconfiguration stops socket-proxy at
+// startup instead of only showing up as a warning for every container later.
+func (ps *allowListSockets) validate() error {
+	ps.mutex.Lock()
+	defer ps.mutex.Unlock()
+	_, err := ps.checkBaseDir()
+	return err
 }
 
 // run keeps the sockets in sync with Docker until ctx is cancelled.
@@ -143,6 +164,11 @@ func (ps *allowListSockets) runOnce(ctx context.Context) error {
 			default:
 				if err := ps.syncContainer(ctx, dockerClient, event.Actor.ID); err != nil {
 					slog.Warn("allowlist sockets: cannot update container", "id", shortID(event.Actor.ID), "error", err)
+					if !isPermanent(err) {
+						// no later event may come for this container, so start over: reconnecting
+						// reconciles everything again after the retry interval
+						return fmt.Errorf("container %s: %w", shortID(event.Actor.ID), err)
+					}
 				}
 			}
 		case err := <-errChan:
@@ -160,6 +186,7 @@ func (ps *allowListSockets) reconcile(ctx context.Context, dockerClient *client.
 		return err
 	}
 	seen := make(map[string]bool)
+	var retry error // problems that may go away, which must not leave a socket missing for good
 	alive := make(map[string]bool, len(containers))
 	for _, cntr := range containers {
 		alive[cntr.ID] = true
@@ -175,6 +202,9 @@ func (ps *allowListSockets) reconcile(ctx context.Context, dockerClient *client.
 		}
 		if err := ps.ensureChecked(allowList, func(id string) (bool, error) { return alive[id], nil }); err != nil {
 			slog.Warn("allowlist sockets: cannot create socket", "container", allowList.ContainerName, "error", err)
+			if !isPermanent(err) {
+				retry = errors.Join(retry, fmt.Errorf("container %s: %w", allowList.ContainerName, err))
+			}
 			continue
 		}
 		seen[allowList.ContainerName] = true
@@ -192,7 +222,7 @@ func (ps *allowListSockets) reconcile(ctx context.Context, dockerClient *client.
 		// still have the directory mounted, so the record of who owns the directory stays.
 		ps.remove(name, false)
 	}
-	return nil
+	return retry
 }
 
 func (ps *allowListSockets) syncContainer(ctx context.Context, dockerClient *client.Client, id string) error {
@@ -211,7 +241,7 @@ func (ps *allowListSockets) syncContainer(ctx context.Context, dockerClient *cli
 	allowList, ok, err := config.ContainerAllowList(containers[idx])
 	if err != nil {
 		ps.release(id, false) // fail closed: invalid labels mean no access, but the container still exists
-		return err
+		return permanentError{err}
 	}
 	if !ok {
 		ps.release(id, false)
@@ -248,7 +278,7 @@ func (ps *allowListSockets) ensureChecked(allowList config.AllowList, exists fun
 		allowList.AllowedBindMounts = ps.defaultBindMounts
 	}
 	if !containerNameRegexp.MatchString(name) {
-		return fmt.Errorf("container name %q cannot be used as a directory name", name)
+		return permanentError{fmt.Errorf("container name %q cannot be used as a directory name", name)}
 	}
 
 	ps.mutex.Lock()
@@ -266,21 +296,28 @@ func (ps *allowListSockets) ensureChecked(allowList config.AllowList, exists fun
 	path := filepath.Join(dir, allowListSocketName)
 	if existing, ok := ps.byName[name]; ok {
 		if existing.id == allowList.ID {
-			existing.set(allowList)
-			return nil
+			if fi, err := os.Lstat(existing.path); err == nil && os.SameFile(fi, existing.info) {
+				existing.set(allowList)
+				return nil
+			}
+			// somebody removed or replaced the socket file: serve a new one instead of a dead one
+			slog.Warn("allowlist socket file vanished or was replaced, creating it again", "container", name)
+			existing.close()
+			delete(ps.byName, name)
+		} else {
+			// A different container took over this name. Never hand its allowlist to the old
+			// container, which may still have this directory mounted: remove the socket and the
+			// directory itself. A bind mount follows the directory, not its path, so the old
+			// container is left with a deleted, empty directory and the new one gets a fresh one.
+			// The old entry stays until the directory is gone, so a failed removal is retried
+			// before anything is published in it.
+			existing.close()
+			if err := os.RemoveAll(dir); err != nil {
+				return fmt.Errorf("cannot replace the directory of the previous container named %q: %w", name, err)
+			}
+			delete(ps.byName, name)
+			slog.Warn("allowlist socket replaced, a new container took the name: a container that was already started before this still has the old directory mounted and must be restarted", "container", name)
 		}
-		// A different container took over this name. Never hand its allowlist to the old
-		// container, which may still have this directory mounted: remove the socket and the
-		// directory itself. A bind mount follows the directory, not its path, so the old
-		// container is left with a deleted, empty directory and the new one gets a fresh one.
-		// The old entry stays until the directory is gone, so a failed removal is retried
-		// before anything is published in it.
-		existing.close()
-		if err := os.RemoveAll(dir); err != nil {
-			return fmt.Errorf("cannot replace the directory of the previous container named %q: %w", name, err)
-		}
-		delete(ps.byName, name)
-		slog.Warn("allowlist socket replaced, a new container took the name: a container that was already started before this still has the old directory mounted and must be restarted", "container", name)
 	} else if err := replaceDirectoryOfLivingPreviousOwner(base, name, allowList.ID, exists); err != nil {
 		return err
 	}
@@ -289,7 +326,7 @@ func (ps *allowListSockets) ensureChecked(allowList config.AllowList, exists fun
 	tempPath := filepath.Join(base, strings.Repeat("t", tempDirMaxLen), allowListSocketName)
 	for _, candidate := range []string{path, tempPath} {
 		if n := len(candidate); n > maxUnixSocketPath {
-			return fmt.Errorf("socket path is too long for a unix socket (%d > %d bytes): %s; use a shorter -allowlistsocketdir", n, maxUnixSocketPath, candidate)
+			return permanentError{fmt.Errorf("socket path is too long for a unix socket (%d > %d bytes): %s; use a shorter -allowlistsocketdir", n, maxUnixSocketPath, candidate)}
 		}
 	}
 	if err := os.MkdirAll(dir, 0o755); err != nil { // #nosec G301 -- the directory is only a mount point; access is decided by who mounts it
@@ -509,15 +546,14 @@ func (ps *allowListSockets) removeByID(id string) { ps.release(id, true) }
 // must outlive the socket unless the container no longer exists.
 func (ps *allowListSockets) release(id string, forget bool) {
 	ps.mutex.Lock()
-	var name string
+	var names []string // a renamed and restarted container can have more than one
 	for n, p := range ps.byName {
 		if p.id == id {
-			name = n
-			break
+			names = append(names, n)
 		}
 	}
 	ps.mutex.Unlock()
-	if name != "" {
+	for _, name := range names {
 		ps.remove(name, forget)
 	}
 }

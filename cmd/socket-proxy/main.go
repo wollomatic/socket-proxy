@@ -150,6 +150,10 @@ func main() {
 	allowListSocksCancel := func() {} // stops following Docker; called at shutdown, because os.Exit skips deferred calls
 	if cfg.AllowListSocketDir != "" {
 		allowListSocks = newAllowListSockets(cfg)
+		if err := allowListSocks.validate(); err != nil {
+			slog.Error("allowlistsocketdir cannot be used", "error", err)
+			os.Exit(1)
+		}
 		var allowListSocksCtx context.Context
 		allowListSocksCtx, allowListSocksCancel = context.WithCancel(context.Background())
 		go allowListSocks.run(allowListSocksCtx)
@@ -194,7 +198,13 @@ func main() {
 		slog.Warn("timeout stopping server", "error", err)
 	}
 	if allowListSocksDone != nil {
-		<-allowListSocksDone
+		// wait for the per-container sockets, but not longer than the grace time: the manager may
+		// be held up by a slow filesystem operation that no context can interrupt
+		select {
+		case <-allowListSocksDone:
+		case <-ctx.Done():
+			slog.Warn("timeout stopping per-container sockets")
+		}
 	}
 	slog.Info("shutdown finished - exiting", "exit code", exitCode)
 	os.Exit(exitCode)
