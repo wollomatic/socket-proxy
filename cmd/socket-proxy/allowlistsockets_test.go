@@ -1303,3 +1303,42 @@ func TestValidateRefusesUnsafeDirectory(t *testing.T) {
 		t.Error("an unsafe directory must be refused at startup")
 	}
 }
+
+// A container that is renamed while socket-proxy runs loses the socket under its old name when it
+// is reconciled, but it may still have that directory mounted. A container that then takes the old
+// name must not be given that directory.
+func TestReconcilePruneKeepsOwnerRecordOfRenamedContainer(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("not needed as root")
+	}
+	d := newFakeDaemon(t, "["+containerJSON("aaaa1111aaaa1111", "svc", "/info")+"]")
+	base := filepath.Join(t.TempDir(), "p")
+	ps := testAllowListSockets(base, d.sock, nil)
+	t.Cleanup(ps.shutdown)
+	reconcile := func() {
+		t.Helper()
+		if err := ps.reconcile(context.Background(), d.client()); err != nil {
+			t.Fatal(err)
+		}
+	}
+	reconcile()
+	keep := filepath.Join(base, "svc", "keep")
+	if err := os.WriteFile(keep, []byte("x"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	d.setContainers("[" + containerJSON("aaaa1111aaaa1111", "svc-old", "/info") + "]") // renamed
+	reconcile()
+	if socketExists(base, "svc") {
+		t.Fatal("the socket under the old name must go")
+	}
+	if got, _ := readOwner(base, "svc"); got != "aaaa1111aaaa1111" {
+		t.Fatalf("owner record = %q, want it kept while the container still exists", got)
+	}
+
+	d.setContainers("[" + containerJSON("aaaa1111aaaa1111", "svc-old", "/info") + "," + containerJSON("bbbb2222bbbb2222", "svc", "/version") + "]")
+	reconcile()
+	if _, err := os.Stat(keep); err == nil {
+		t.Error("the new container must not get the directory that the renamed container may still have mounted")
+	}
+}
