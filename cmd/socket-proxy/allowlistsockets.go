@@ -26,7 +26,8 @@ import (
 const (
 	allowListSocketName          = "docker.sock"
 	allowListSocketRetryInterval = 2 * time.Second
-	maxUnixSocketPath            = 107 // sun_path is 108 bytes including the trailing NUL on Linux
+	allowListSweepInterval       = time.Hour // how often directories of destroyed containers are cleaned up
+	maxUnixSocketPath            = 107       // sun_path is 108 bytes including the trailing NUL on Linux
 	tempDirPrefix                = ".s"
 	tempDirMaxLen                = len(tempDirPrefix) + 10 // os.MkdirTemp appends a random decimal number (up to 10 digits)
 )
@@ -80,6 +81,7 @@ type allowListSockets struct {
 	defaultBindMounts []string      // global -allowbindmountfrom, inherited by sockets whose labels set none
 	reserved          string        // the default endpoint (-proxysocketendpoint), which must never be inside dir
 	retryInterval     time.Duration // wait before reconnecting to Docker after an error
+	sweepInterval     time.Duration // how often to remove directories of containers that no longer exist
 
 	mutex   sync.Mutex
 	byName  map[string]*allowListSocket
@@ -96,6 +98,7 @@ func newAllowListSockets(cfg *config.Config) *allowListSockets {
 		defaultBindMounts: cfg.AllowLists.Default.AllowedBindMounts,
 		reserved:          cfg.ProxySocketEndpoint,
 		retryInterval:     allowListSocketRetryInterval,
+		sweepInterval:     allowListSweepInterval,
 		byName:            make(map[string]*allowListSocket),
 	}
 }
@@ -142,7 +145,7 @@ func (ps *allowListSockets) runOnce(ctx context.Context) error {
 	// subscribe first so that no event is lost between listing and subscribing
 	filter := filters.NewArgs()
 	filter.Add("type", "container")
-	for _, action := range []string{"create", "start", "restart", "destroy"} {
+	for _, action := range []string{"create", "start", "restart", "rename", "destroy"} {
 		filter.Add("event", action)
 	}
 	eventsChan, errChan := dockerClient.Events(ctx, events.ListOptions{Filters: filter})
@@ -150,17 +153,25 @@ func (ps *allowListSockets) runOnce(ctx context.Context) error {
 	if err := ps.reconcile(ctx, dockerClient); err != nil {
 		return err
 	}
+	sweep := time.NewTicker(ps.sweepInterval)
+	defer sweep.Stop()
 	for {
 		select {
 		case <-ctx.Done():
 			return nil
+		case <-sweep.C:
+			if containers, err := dockerClient.ContainerList(ctx, container.ListOptions{All: true}); err != nil {
+				slog.Warn("allowlist sockets: cannot clean up directories of destroyed containers", "error", err)
+			} else {
+				ps.sweep(containers)
+			}
 		case event, ok := <-eventsChan:
 			if !ok {
 				return errors.New("Docker event stream closed")
 			}
 			switch event.Action {
 			case "destroy":
-				ps.removeByID(event.Actor.ID) // the container is gone, so its directory has no owner any more
+				ps.removeByID(event.Actor.ID) // the container is gone; its directory is cleaned up later
 			default:
 				if err := ps.syncContainer(ctx, dockerClient, event.Actor.ID); err != nil {
 					slog.Warn("allowlist sockets: cannot update container", "id", shortID(event.Actor.ID), "error", err)
@@ -219,9 +230,10 @@ func (ps *allowListSockets) reconcile(ctx context.Context, dockerClient *client.
 	ps.mutex.Unlock()
 	for _, name := range stale {
 		// Only the socket goes. The container may still exist (for example under another name) and
-		// still have the directory mounted, so the record of who owns the directory stays.
-		ps.remove(name, false)
+		// still have the directory mounted, so the directory and the record of its owner stay.
+		ps.remove(name)
 	}
+	ps.sweep(containers)
 	return retry
 }
 
@@ -240,11 +252,11 @@ func (ps *allowListSockets) syncContainer(ctx context.Context, dockerClient *cli
 	}
 	allowList, ok, err := config.ContainerAllowList(containers[idx])
 	if err != nil {
-		ps.release(id, false) // fail closed: invalid labels mean no access, but the container still exists
+		ps.release(id) // fail closed: invalid labels mean no access, but the container still exists
 		return permanentError{err}
 	}
 	if !ok {
-		ps.release(id, false)
+		ps.release(id)
 		return nil
 	}
 	return ps.ensureChecked(allowList, func(previous string) (bool, error) {
@@ -367,7 +379,15 @@ func (ps *allowListSockets) ensureChecked(allowList config.AllowList, exists fun
 		_ = l.Close()
 		return err
 	}
-	if err := os.Rename(tempSocket, path); err != nil {
+	err = os.Rename(tempSocket, path)
+	if errors.Is(err, os.ErrPermission) && replaceEmptyDirectory(dir) {
+		// Docker creates a missing mount source itself, as root, when a container is started
+		// before socket-proxy has made its directory (after a reboot, say). We own the socket
+		// directory, so an empty directory like that can be replaced with one of our own.
+		slog.Warn("allowlist socket directory was not writable and empty, replaced it: a container that was already started before this has the old directory mounted and must be restarted", "container", name)
+		err = os.Rename(tempSocket, path)
+	}
+	if err != nil {
 		_ = l.Close()
 		if errors.Is(err, os.ErrPermission) {
 			// Docker creates a missing bind mount source directory itself, as root, before we see the container.
@@ -383,6 +403,16 @@ func (ps *allowListSockets) ensureChecked(allowList config.AllowList, exists fun
 		}),
 	}
 	ps.byName[name] = p
+	// The container may have been renamed: its sockets under other names would serve a directory
+	// nobody is told about any more. Closing a socket does not release a mount, so the old
+	// directory and its owner record stay.
+	for other, q := range ps.byName {
+		if q.id == allowList.ID && other != name {
+			delete(ps.byName, other)
+			q.close()
+			slog.Info("allowlist socket removed, the container was renamed", "container", other, "now", name)
+		}
+	}
 	go func() {
 		if err := p.srv.Serve(l); err != nil && !errors.Is(err, http.ErrServerClosed) {
 			slog.Error("allowlist socket server problem", "container", name, "error", err)
@@ -391,6 +421,15 @@ func (ps *allowListSockets) ensureChecked(allowList config.AllowList, exists fun
 	slog.Info("allowlist socket created", "container", name, "path", path)
 	allowList.Print(path, ps.logJSON)
 	return nil
+}
+
+// replaceEmptyDirectory replaces dir with a new, empty directory that belongs to us. It does
+// nothing if dir has anything in it.
+func replaceEmptyDirectory(dir string) bool {
+	if err := os.Remove(dir); err != nil { // not RemoveAll: only an empty directory goes
+		return false
+	}
+	return os.Mkdir(dir, 0o755) == nil // #nosec G301 -- the directory is only a mount point; access is decided by who mounts it
 }
 
 // checkBaseDir refuses an allowlist socket directory that other users could tamper with,
@@ -538,15 +577,16 @@ func replaceDirectoryOfLivingPreviousOwner(base, name, id string, exists func(id
 	return nil
 }
 
-// removeByID removes the socket of a container that is gone, and forgets who owned its directory.
-func (ps *allowListSockets) removeByID(id string) { ps.release(id, true) }
+// removeByID removes the sockets of a container that is gone. Its directory and the record of its
+// owner stay for now: a replacement may be using the directory already, so sweep removes them later,
+// when the list of containers is known.
+func (ps *allowListSockets) removeByID(id string) { ps.release(id) }
 
-// release removes the socket of the container. Only if forget is set, the record of who owns the
-// directory goes too: closing a listener does not release a container's mount, so the record
-// must outlive the socket unless the container no longer exists.
-func (ps *allowListSockets) release(id string, forget bool) {
+// release removes every socket of the container. Closing a socket does not release a container's
+// mount, so neither the directory nor the record of its owner is touched.
+func (ps *allowListSockets) release(id string) {
 	ps.mutex.Lock()
-	var names []string // a renamed and restarted container can have more than one
+	var names []string
 	for n, p := range ps.byName {
 		if p.id == id {
 			names = append(names, n)
@@ -554,27 +594,68 @@ func (ps *allowListSockets) release(id string, forget bool) {
 	}
 	ps.mutex.Unlock()
 	for _, name := range names {
-		ps.remove(name, forget)
+		ps.remove(name)
 	}
 }
 
-func (ps *allowListSockets) remove(name string, forget bool) {
+func (ps *allowListSockets) remove(name string) {
 	ps.mutex.Lock()
 	p, ok := ps.byName[name]
 	delete(ps.byName, name)
-	base := ps.base
 	ps.mutex.Unlock()
 	if !ok {
 		return
 	}
 	p.close()
-	if forget && base != "" {
-		// only if the record still names this container; a replacement may have its own by now
-		if owner, err := readOwner(base, name); err == nil && owner == p.id {
-			_ = os.Remove(ownerFile(base, name))
+	slog.Info("allowlist socket removed", "container", name)
+}
+
+// sweep removes the directories that socket-proxy handed out to containers that no longer exist,
+// together with the record of their owner. Directories without such a record are never touched:
+// the administrator may have created them for a container that does not exist yet. A directory is
+// also kept while any container uses its name, because that container may be about to mount it.
+// Only empty directories go (apart from our own socket file), so nothing of anybody's is deleted.
+func (ps *allowListSockets) sweep(containers []container.Summary) {
+	alive := make(map[string]bool, len(containers))
+	inUse := make(map[string]bool)
+	for _, cntr := range containers {
+		alive[cntr.ID] = true
+		for _, n := range cntr.Names {
+			inUse[strings.TrimPrefix(n, "/")] = true
 		}
 	}
-	slog.Info("allowlist socket removed", "container", name)
+	ps.mutex.Lock()
+	defer ps.mutex.Unlock()
+	if ps.stopped || ps.base == "" {
+		return
+	}
+	entries, err := os.ReadDir(ps.base)
+	if err != nil {
+		return
+	}
+	for _, entry := range entries {
+		name, isRecord := strings.CutPrefix(entry.Name(), ownerFilePrefix)
+		if !isRecord || !containerNameRegexp.MatchString(name) {
+			continue
+		}
+		owner, err := readOwner(ps.base, name)
+		if err != nil || owner == "" || alive[owner] || inUse[name] {
+			continue
+		}
+		if _, served := ps.byName[name]; served {
+			continue
+		}
+		dir := filepath.Join(ps.base, name)
+		if fi, err := os.Lstat(filepath.Join(dir, allowListSocketName)); err == nil && fi.Mode()&os.ModeSocket != 0 {
+			_ = os.Remove(filepath.Join(dir, allowListSocketName)) // a stale socket of ours
+		}
+		if err := os.Remove(dir); err != nil && !errors.Is(err, os.ErrNotExist) {
+			slog.Debug("allowlist sockets: directory of a destroyed container is not empty, keeping it", "container", name)
+			continue
+		}
+		_ = os.Remove(ownerFile(ps.base, name))
+		slog.Info("allowlist socket directory of a destroyed container removed", "container", name)
+	}
 }
 
 // close stops the server right away, for example because the container is gone.

@@ -272,8 +272,9 @@ type fakeDaemon struct {
 	endFirst     bool // end the first event stream when releaseFirst is closed, to simulate a broken connection
 	releaseFirst chan struct{}
 	events       chan events.Message
-	listStatus   int // if set, the container list fails with this HTTP status
-	streams      int // event streams that are open right now
+	listStatus   int    // if set, the container list fails with this HTTP status
+	streams      int    // event streams that are open right now
+	eventQuery   string // the filters the last event stream was opened with
 }
 
 func newFakeDaemon(t *testing.T, containers string) *fakeDaemon {
@@ -314,6 +315,7 @@ func (d *fakeDaemon) serve(w http.ResponseWriter, r *http.Request) {
 	case strings.HasSuffix(r.URL.Path, "/events"):
 		d.mu.Lock()
 		d.eventConns++
+		d.eventQuery = r.URL.Query().Get("filters")
 		first := d.eventConns == 1
 		d.streams++
 		d.mu.Unlock()
@@ -354,6 +356,12 @@ func (d *fakeDaemon) setContainers(list string) {
 
 func (d *fakeDaemon) emit(action events.Action, id string) {
 	d.events <- events.Message{Type: "container", Action: action, Actor: events.Actor{ID: id}}
+}
+
+func (d *fakeDaemon) filtersOfLastStream() string {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	return d.eventQuery
 }
 
 func (d *fakeDaemon) openStreams() int {
@@ -1106,7 +1114,7 @@ func TestEnsureUnreadableOwnerRecordBlocksPublishing(t *testing.T) {
 	if err := ps.ensure(allowGET("id", "svc", "/info")); err != nil {
 		t.Fatal(err)
 	}
-	ps.remove("svc", false)
+	ps.remove("svc")
 	rec := ownerFile(base, "svc")
 	if err := os.Chmod(rec, 0); err != nil {
 		t.Fatal(err)
@@ -1153,25 +1161,24 @@ func TestEnsureCheckedReplacesDirectoryOfLivingPreviousOwner(t *testing.T) {
 	}
 }
 
-// Dropping a socket because the container was renamed or went away must not release the record
-// that protects the directory; only the destruction of the container does.
-func TestRemoveKeepsOwnerRecordUnlessForgotten(t *testing.T) {
+// Removing a socket, also because the container was destroyed, leaves the directory and the
+// record of its owner alone: a replacement may be mounting it right now. sweep cleans up later.
+func TestRemoveKeepsDirectoryAndOwnerRecord(t *testing.T) {
 	base := filepath.Join(t.TempDir(), "p")
 	ps := testAllowListSockets(base, "/nonexistent", nil)
 	t.Cleanup(ps.shutdown)
 	if err := ps.ensure(allowGET("a", "svc", "/info")); err != nil {
 		t.Fatal(err)
 	}
-	ps.remove("svc", false)
-	if got, _ := readOwner(base, "svc"); got != "a" {
-		t.Fatalf("owner record after pruning = %q, want it kept", got)
-	}
-	if err := ps.ensure(allowGET("a", "svc", "/info")); err != nil {
-		t.Fatal(err)
-	}
 	ps.removeByID("a")
-	if got, _ := readOwner(base, "svc"); got != "" {
-		t.Fatalf("owner record after destroy = %q, want it gone", got)
+	if socketExists(base, "svc") {
+		t.Fatal("the socket must go")
+	}
+	if got, _ := readOwner(base, "svc"); got != "a" {
+		t.Fatalf("owner record = %q, want it kept", got)
+	}
+	if _, err := os.Stat(filepath.Join(base, "svc")); err != nil {
+		t.Fatalf("the directory must stay: %v", err)
 	}
 }
 
@@ -1273,19 +1280,144 @@ func TestEnsureRecreatesVanishedSocket(t *testing.T) {
 	_ = c.Close()
 }
 
-// A renamed and restarted container can have two sockets; destroying it removes both.
-func TestRemoveByIDRemovesEverySocketOfTheContainer(t *testing.T) {
+// When a container is renamed, its socket moves to the new name. The old directory stays,
+// because the container may still have it mounted.
+func TestEnsureFollowsRename(t *testing.T) {
 	base := filepath.Join(t.TempDir(), "p")
 	ps := testAllowListSockets(base, "/nonexistent", nil)
 	t.Cleanup(ps.shutdown)
-	for _, name := range []string{"old-name", "new-name"} {
-		if err := ps.ensure(allowGET("id", name, "/info")); err != nil {
-			t.Fatal(err)
-		}
+	if err := ps.ensure(allowGET("id", "old-name", "/info")); err != nil {
+		t.Fatal(err)
+	}
+	if err := ps.ensure(allowGET("id", "new-name", "/info")); err != nil {
+		t.Fatal(err)
+	}
+	if socketExists(base, "old-name") {
+		t.Error("the socket under the old name must be closed")
+	}
+	if !socketExists(base, "new-name") {
+		t.Error("the container needs a socket under its new name")
+	}
+	if got, _ := readOwner(base, "old-name"); got != "id" {
+		t.Errorf("owner record of the old directory = %q, want it kept", got)
 	}
 	ps.removeByID("id")
-	if socketExists(base, "old-name") || socketExists(base, "new-name") {
-		t.Error("every socket of the destroyed container must be removed")
+	if socketExists(base, "new-name") {
+		t.Error("destroying the container must remove its socket")
+	}
+}
+
+// Docker follows rename events: the socket appears under the new name without a restart.
+func TestRunOnceFollowsRename(t *testing.T) {
+	d := newFakeDaemon(t, "["+containerJSON("aaaa1111aaaa1111", "web", "/info")+"]")
+	base := filepath.Join(t.TempDir(), "p")
+	ps := testAllowListSockets(base, d.sock, nil)
+	t.Cleanup(ps.shutdown)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	go func() { _ = ps.runOnce(ctx) }()
+	waitFor(t, "socket", func() bool { return socketExists(base, "web") })
+
+	d.setContainers("[" + containerJSON("aaaa1111aaaa1111", "web2", "/info") + "]")
+	d.emit(events.ActionRename, "aaaa1111aaaa1111")
+	waitFor(t, "socket under the new name", func() bool { return socketExists(base, "web2") && !socketExists(base, "web") })
+	for _, action := range []string{"create", "start", "restart", "rename", "destroy"} {
+		if !strings.Contains(d.filtersOfLastStream(), action) {
+			t.Errorf("the event stream must ask for %q events, filters: %s", action, d.filtersOfLastStream())
+		}
+	}
+}
+
+// An empty directory that we cannot write to (Docker created it as root when a container started
+// before socket-proxy did) is replaced. One with something in it is not.
+func TestEnsureReplacesEmptyUnwritableDirectory(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("root can write anywhere")
+	}
+	base := filepath.Join(t.TempDir(), "p")
+	ps := testAllowListSockets(base, "/nonexistent", nil)
+	t.Cleanup(ps.shutdown)
+	if err := os.MkdirAll(base, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Mkdir(filepath.Join(base, "svc"), 0o500); err != nil {
+		t.Fatal(err)
+	}
+	if err := ps.ensure(allowGET("id", "svc", "/info")); err != nil {
+		t.Fatalf("an empty unwritable directory must be replaced: %v", err)
+	}
+	if !socketExists(base, "svc") {
+		t.Error("the socket must exist")
+	}
+
+	if err := os.MkdirAll(filepath.Join(base, "full", "x"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(filepath.Join(base, "full"), 0o500); err != nil {
+		t.Fatal(err)
+	}
+	defer os.Chmod(filepath.Join(base, "full"), 0o700)
+	if err := ps.ensure(allowGET("id2", "full", "/info")); err == nil {
+		t.Error("a directory with something in it must not be replaced")
+	}
+	if _, err := os.Stat(filepath.Join(base, "full", "x")); err != nil {
+		t.Error("its content must be untouched")
+	}
+}
+
+func containerSummary(id, name string) container.Summary {
+	return container.Summary{ID: id, Names: []string{"/" + name}}
+}
+
+// Directories that socket-proxy handed out to containers that are gone are cleaned up. Nothing
+// else is touched.
+func TestSweep(t *testing.T) {
+	base := filepath.Join(t.TempDir(), "p")
+	ps := testAllowListSockets(base, "/nonexistent", nil)
+	t.Cleanup(ps.shutdown)
+	for _, c := range []struct{ id, name string }{{"dead", "gone"}, {"alive", "kept"}, {"dead2", "reused"}, {"dead3", "notempty"}} {
+		if err := ps.ensure(allowGET(c.id, c.name, "/info")); err != nil {
+			t.Fatal(err)
+		}
+		ps.removeByID(c.id) // as if destroyed: the socket goes, directory and record stay
+	}
+	if err := ps.ensure(allowGET("alive", "kept", "/info")); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(base, "notempty", "precious"), []byte("x"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Mkdir(filepath.Join(base, "mine"), 0o755); err != nil { // made by the administrator, no record
+		t.Fatal(err)
+	}
+	// a living container that was renamed: it may still have its old directory mounted
+	if err := ps.ensure(allowGET("renamed", "before", "/info")); err != nil {
+		t.Fatal(err)
+	}
+	if err := ps.ensure(allowGET("renamed", "after", "/info")); err != nil {
+		t.Fatal(err)
+	}
+
+	ps.sweep([]container.Summary{containerSummary("alive", "kept"), containerSummary("other", "reused"), containerSummary("renamed", "after")})
+
+	exists := func(p string) bool { _, err := os.Stat(filepath.Join(base, p)); return err == nil }
+	if exists("gone") || exists(".owner.gone") {
+		t.Error("the directory and record of a destroyed container must be removed")
+	}
+	if !exists("kept") || !exists(".owner.kept") {
+		t.Error("a living container's directory must stay")
+	}
+	if !exists("reused") || !exists(".owner.reused") {
+		t.Error("a directory whose name is used by another container must stay")
+	}
+	if !exists("before") || !exists(".owner.before") {
+		t.Error("the old directory of a living, renamed container must stay")
+	}
+	if !exists("notempty/precious") {
+		t.Error("a directory with other content must never be deleted")
+	}
+	if !exists("mine") {
+		t.Error("a directory without an owner record must never be touched")
 	}
 }
 
