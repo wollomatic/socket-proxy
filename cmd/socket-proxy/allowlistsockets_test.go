@@ -264,17 +264,18 @@ func TestAllowListSocketsRefuseUnsafeDirectories(t *testing.T) {
 
 // fakeDaemon serves just enough of the Docker API: ping, container list and an event stream.
 type fakeDaemon struct {
-	t            *testing.T
-	sock         string
-	mu           sync.Mutex
-	containers   string
-	eventConns   int
-	endFirst     bool // end the first event stream when releaseFirst is closed, to simulate a broken connection
-	releaseFirst chan struct{}
-	events       chan events.Message
-	listStatus   int    // if set, the container list fails with this HTTP status
-	streams      int    // event streams that are open right now
-	eventQuery   string // the filters the last event stream was opened with
+	t             *testing.T
+	sock          string
+	mu            sync.Mutex
+	containers    string
+	eventConns    int
+	endFirst      bool // end the first event stream when releaseFirst is closed, to simulate a broken connection
+	releaseFirst  chan struct{}
+	events        chan events.Message
+	stallFullList bool   // if set, a list of all containers (no filter) never answers, as a hung Docker would
+	listStatus    int    // if set, the container list fails with this HTTP status
+	streams       int    // event streams that are open right now
+	eventQuery    string // the filters the last event stream was opened with
 }
 
 func newFakeDaemon(t *testing.T, containers string) *fakeDaemon {
@@ -302,6 +303,13 @@ func (d *fakeDaemon) serve(w http.ResponseWriter, r *http.Request) {
 		d.mu.Unlock()
 		if status != 0 {
 			http.Error(w, "list failed", status)
+			return
+		}
+		d.mu.Lock()
+		stall := d.stallFullList && r.URL.Query().Get("filters") == ""
+		d.mu.Unlock()
+		if stall {
+			<-r.Context().Done()
 			return
 		}
 		if r.URL.Query().Get("all") != "1" {
@@ -475,6 +483,7 @@ func testAllowListSockets(dir, dockerSocket string, defaultBindMounts []string) 
 	return newAllowListSockets(&config.Config{
 		AllowListSocketDir:          dir,
 		ProxySocketEndpointFileMode: 0o600,
+		DockerRequestTimeout:        30,
 		SocketPath:                  dockerSocket,
 		AllowLists:                  &config.AllowListRegistry{Default: config.AllowList{AllowedBindMounts: defaultBindMounts}},
 	})
@@ -1321,8 +1330,12 @@ func TestRunOnceFollowsRename(t *testing.T) {
 	d.setContainers("[" + containerJSON("aaaa1111aaaa1111", "web2", "/info") + "]")
 	d.emit(events.ActionRename, "aaaa1111aaaa1111")
 	waitFor(t, "socket under the new name", func() bool { return socketExists(base, "web2") && !socketExists(base, "web") })
+	var query map[string]map[string]bool // the Docker filter encoding: name -> value -> true
+	if err := json.Unmarshal([]byte(d.filtersOfLastStream()), &query); err != nil {
+		t.Fatalf("cannot decode the event filters %q: %v", d.filtersOfLastStream(), err)
+	}
 	for _, action := range []string{"create", "start", "restart", "rename", "destroy"} {
-		if !strings.Contains(d.filtersOfLastStream(), action) {
+		if !query["event"][action] {
 			t.Errorf("the event stream must ask for %q events, filters: %s", action, d.filtersOfLastStream())
 		}
 	}
@@ -1473,4 +1486,80 @@ func TestReconcilePruneKeepsOwnerRecordOfRenamedContainer(t *testing.T) {
 	if _, err := os.Stat(keep); err == nil {
 		t.Error("the new container must not get the directory that the renamed container may still have mounted")
 	}
+}
+
+// When the previous container of a name is gone, a new container may have mounted the directory
+// already, so the directory is kept; only the socket and the owner change.
+func TestEnsureTakeoverKeepsDirectoryOfRemovedContainer(t *testing.T) {
+	base := filepath.Join(t.TempDir(), "p")
+	ps := testAllowListSockets(base, "/nonexistent", nil)
+	t.Cleanup(ps.shutdown)
+	if err := ps.ensure(allowGET("old-id", "svc", "/containers/json")); err != nil {
+		t.Fatal(err)
+	}
+	oldInfo, err := os.Stat(filepath.Join(base, "svc"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	gone := func(string) (bool, error) { return false, nil }
+	if err := ps.ensureChecked(allowGET("new-id", "svc", "/info"), gone); err != nil {
+		t.Fatal(err)
+	}
+	newInfo, err := os.Stat(filepath.Join(base, "svc"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !os.SameFile(oldInfo, newInfo) {
+		t.Error("the directory must be kept when the previous container is gone")
+	}
+	if !socketExists(base, "svc") {
+		t.Error("the new container must have a socket")
+	}
+}
+
+// A relative default endpoint inside the managed directory is refused, like an absolute one.
+func TestCheckReservedRelativeEndpoint(t *testing.T) {
+	dir := t.TempDir()
+	t.Chdir(dir)
+	ps := testAllowListSockets(filepath.Join(dir, "sockets"), "/nonexistent", nil)
+	ps.reserved = "sockets/default.sock"
+	if err := ps.checkReserved(filepath.Join(dir, "sockets")); err == nil {
+		t.Error("a relative endpoint inside the directory must be refused")
+	}
+}
+
+func TestReadAndRestoreBodyLimit(t *testing.T) {
+	big := strings.NewReader(strings.Repeat("a", int(maxInspectedBodySize)+1))
+	r := httptest.NewRequest(http.MethodPost, "/containers/create", big)
+	if _, err := readAndRestoreBody(r); !errors.Is(err, errBodyTooLarge) {
+		t.Errorf("want errBodyTooLarge, got %v", err)
+	}
+	r = httptest.NewRequest(http.MethodPost, "/containers/create", strings.NewReader("{}"))
+	if body, err := readAndRestoreBody(r); err != nil || string(body) != "{}" {
+		t.Errorf("small body: %q, %v", body, err)
+	}
+}
+
+// A Docker that stops answering a periodic list must not stall the event loop: the request is
+// abandoned after the timeout and later events are still handled.
+func TestSweepTimeoutDoesNotBlockEvents(t *testing.T) {
+	d := newFakeDaemon(t, "["+containerJSON("aaaa1111aaaa1111", "web", "/info")+"]")
+	base := filepath.Join(t.TempDir(), "p")
+	ps := testAllowListSockets(base, d.sock, nil)
+	ps.sweepInterval = 50 * time.Millisecond
+	ps.requestTimeout = 200 * time.Millisecond
+	t.Cleanup(ps.shutdown)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	go func() { _ = ps.runOnce(ctx) }()
+	waitFor(t, "socket", func() bool { return socketExists(base, "web") })
+
+	d.mu.Lock()
+	d.stallFullList = true
+	d.mu.Unlock()
+	time.Sleep(150 * time.Millisecond) // a sweep is now waiting for the daemon
+
+	d.setContainers("[" + containerJSON("aaaa1111aaaa1111", "web2", "/info") + "]")
+	d.emit(events.ActionRename, "aaaa1111aaaa1111")
+	waitFor(t, "rename to be handled after the stalled sweep timed out", func() bool { return socketExists(base, "web2") })
 }

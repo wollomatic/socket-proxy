@@ -105,6 +105,23 @@ func main() {
 		},
 	}
 
+	// Per-container unix sockets: validate the directory and install the mount guard before any
+	// request can be served, so no request ever reaches the handler without the guard.
+	var allowListSocks *allowListSockets
+	if cfg.AllowListSocketDir != "" {
+		allowListSocks = newAllowListSockets(cfg)
+		if err := allowListSocks.validate(); err != nil {
+			slog.Error("allowlistsocketdir cannot be used", "error", err)
+			os.Exit(1)
+		}
+		socketMountGuard = newMountGuard(
+			[]string{cfg.AllowListSocketDir, allowListSocks.resolvedDir()},
+			[]string{cfg.ProxySocketEndpoint, resolveFilePath(cfg.ProxySocketEndpoint)},
+		)
+	}
+
+	maxInspectedBodySize = int64(cfg.MaxInspectedBodySize)
+
 	var l net.Listener
 	if cfg.ProxySocketEndpoint != "" {
 		if _, err = os.Stat(cfg.ProxySocketEndpoint); err == nil {
@@ -145,19 +162,9 @@ func main() {
 
 	slog.Info("socket-proxy running and listening...")
 
-	// start per-container unix sockets if configured
-	var allowListSocks *allowListSockets
+	// start following Docker for the per-container unix sockets (validated and guarded above)
 	allowListSocksCancel := func() {} // stops following Docker; called at shutdown, because os.Exit skips deferred calls
-	if cfg.AllowListSocketDir != "" {
-		allowListSocks = newAllowListSockets(cfg)
-		if err := allowListSocks.validate(); err != nil {
-			slog.Error("allowlistsocketdir cannot be used", "error", err)
-			os.Exit(1)
-		}
-		socketMountGuard = newMountGuard(
-			[]string{cfg.AllowListSocketDir, allowListSocks.resolvedDir()},
-			[]string{cfg.ProxySocketEndpoint, resolveFilePath(cfg.ProxySocketEndpoint)},
-		)
+	if allowListSocks != nil {
 		var allowListSocksCtx context.Context
 		allowListSocksCtx, allowListSocksCancel = context.WithCancel(context.Background())
 		go allowListSocks.run(allowListSocksCtx)

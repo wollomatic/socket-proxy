@@ -128,9 +128,9 @@ func TestInitConfig_AllowListSocketDir(t *testing.T) {
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			if tt.env != "" {
-				t.Setenv("SP_ALLOWLISTSOCKETDIR", tt.env)
-			}
+			// set both explicitly, so that values exported in the environment cannot change the case
+			t.Setenv("SP_ALLOWLISTSOCKETDIR", tt.env)
+			t.Setenv("SP_PROXYSOCKETENDPOINT", "")
 			restore := resetFlagsForTest(t, append([]string{"socket-proxy"}, tt.args...))
 			defer restore()
 
@@ -167,5 +167,55 @@ func TestContainerAllowList_OnlyUsesOwnLabelPrefix(t *testing.T) {
 	own := container.Summary{ID: "b", Names: []string{"/own"}, Labels: map[string]string{"traefik-socket-proxy.allow.get": "/info"}}
 	if al, ok, err := ContainerAllowList(own); err != nil || !ok || al.ContainerName != "own" {
 		t.Errorf("labels of our own prefix must be used: ok=%v err=%v al=%+v", ok, err, al)
+	}
+}
+
+func TestInitConfig_RelativeEndpointInsideDirIsRefused(t *testing.T) {
+	t.Setenv("SP_ALLOWLISTSOCKETDIR", "")
+	t.Setenv("SP_PROXYSOCKETENDPOINT", "")
+	wd, _ := os.Getwd()
+	restore := resetFlagsForTest(t, []string{"socket-proxy", "-proxysocketendpoint=sockets/default.sock", "-allowlistsocketdir=" + wd + "/sockets"})
+	defer restore()
+	if _, err := InitConfig(); err == nil {
+		t.Error("a relative endpoint inside the directory must be refused")
+	}
+}
+
+func TestInitConfig_RequestLimits(t *testing.T) {
+	tests := []struct {
+		name        string
+		envBody     string
+		envTimeout  string
+		args        []string
+		wantBody    uint
+		wantTimeout uint
+		wantErr     bool
+	}{
+		{name: "defaults", wantBody: 4 << 20, wantTimeout: 30},
+		{name: "env", envBody: "1048576", envTimeout: "5", wantBody: 1 << 20, wantTimeout: 5},
+		{name: "flag overrides env", envBody: "1048576", args: []string{"-maxinspectedbodysize=2048", "-dockerrequesttimeout=7"}, wantBody: 2048, wantTimeout: 7},
+		{name: "zero body size", args: []string{"-maxinspectedbodysize=0"}, wantErr: true},
+		{name: "zero timeout", args: []string{"-dockerrequesttimeout=0"}, wantErr: true},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Setenv("SP_MAXINSPECTEDBODYSIZE", tt.envBody)
+			t.Setenv("SP_DOCKERREQUESTTIMEOUT", tt.envTimeout)
+			restore := resetFlagsForTest(t, append([]string{"socket-proxy"}, tt.args...))
+			defer restore()
+			cfg, err := InitConfig()
+			if tt.wantErr {
+				if err == nil {
+					t.Fatal("InitConfig() unexpectedly succeeded")
+				}
+				return
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			if cfg.MaxInspectedBodySize != tt.wantBody || cfg.DockerRequestTimeout != tt.wantTimeout {
+				t.Errorf("got body %d, timeout %d; want %d, %d", cfg.MaxInspectedBodySize, cfg.DockerRequestTimeout, tt.wantBody, tt.wantTimeout)
+			}
+		})
 	}
 }

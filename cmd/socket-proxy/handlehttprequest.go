@@ -41,7 +41,7 @@ func serveWithAllowList(w http.ResponseWriter, r *http.Request, allowList config
 	// because they bring along that container's mount of its socket directory.
 	if socketMountGuard != nil {
 		if err := checkMountSources(r, socketMountGuard.check); err != nil {
-			communicateBlockedRequest(w, r, "bind mount restriction: "+err.Error(), http.StatusForbidden)
+			communicateBlockedRequest(w, r, "bind mount restriction: "+err.Error(), mountCheckStatus(err))
 			return
 		}
 	}
@@ -160,4 +160,12 @@ func sendHTTPError(w http.ResponseWriter, status int) {
 func communicateBlockedRequest(w http.ResponseWriter, r *http.Request, reason string, status int) {
 	slog.Warn("blocked request", "reason", reason, "method", r.Method, "URL", r.URL, "client", r.RemoteAddr, "response", status) // #nosec G706 - structured logging (slog) safely encodes values
 	sendHTTPError(w, status)
+}
+
+// mountCheckStatus is the HTTP status for a request that the mount checks refused.
+func mountCheckStatus(err error) int {
+	if errors.Is(err, errBodyTooLarge) {
+		return http.StatusRequestEntityTooLarge
+	}
+	return http.StatusForbidden
 }

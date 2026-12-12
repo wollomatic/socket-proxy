@@ -30,6 +30,8 @@ const (
 	defaultProxySocketEndpoint         = ""                     // empty string means no socket listener, but regular TCP listener
 	defaultProxySocketEndpointFileMode = uint(0o600)            // set the file mode of the unix socket endpoint
 	defaultAllowBindMountFrom          = ""                     // empty string means no bind mount restrictions
+	defaultMaxInspectedBodySize        = uint(4 << 20)          // maximum size in bytes of a request body that is read to look for bind mounts
+	defaultDockerRequestTimeout        = uint(30)               // maximum time in seconds for one Docker API request of the per-container socket manager
 	defaultDockerLabelPrefix           = "socket-proxy"         // prefix before .allow. in per-container allowlist labels
 	defaultProxyContainerName          = ""                     // socket-proxy Docker container name (empty string disables container labels for allowlists)
 )
@@ -49,6 +51,8 @@ type Config struct {
 	ProxySocketEndpoint         string
 	ProxySocketEndpointFileMode os.FileMode
 	ProxyContainerName          string
+	MaxInspectedBodySize        uint   // largest request body (bytes) that is read to look for bind mounts
+	DockerRequestTimeout        uint   // seconds one Docker API request of the per-container socket manager may take
 	AllowListSocketDir          string // directory for per-container unix sockets (empty = disabled)
 }
 
@@ -104,6 +108,8 @@ func InitConfig() (*Config, error) {
 		defaultProxySocketEndpointValue         = defaultProxySocketEndpoint
 		defaultProxySocketEndpointFileModeValue = defaultProxySocketEndpointFileMode
 		defaultAllowListSocketDirValue          = ""
+		defaultMaxInspectedBodySizeValue        = defaultMaxInspectedBodySize
+		defaultDockerRequestTimeoutValue        = defaultDockerRequestTimeout
 		defaultAllowBindMountFromValue          = defaultAllowBindMountFrom
 		defaultDockerLabelPrefixValue           = defaultDockerLabelPrefix
 		defaultProxyContainerNameValue          = defaultProxyContainerName
@@ -172,6 +178,17 @@ func InitConfig() (*Config, error) {
 		defaultAllowListSocketDirValue = val
 	}
 
+	if val, ok := os.LookupEnv("SP_MAXINSPECTEDBODYSIZE"); ok && val != "" {
+		if parsedVal, err := strconv.ParseUint(val, 10, 32); err == nil {
+			defaultMaxInspectedBodySizeValue = uint(parsedVal)
+		}
+	}
+	if val, ok := os.LookupEnv("SP_DOCKERREQUESTTIMEOUT"); ok && val != "" {
+		if parsedVal, err := strconv.ParseUint(val, 10, 32); err == nil {
+			defaultDockerRequestTimeoutValue = uint(parsedVal)
+		}
+	}
+
 	methodAllowLists := newMethodRegexes()
 
 	// multiple values per method
@@ -197,6 +214,8 @@ func InitConfig() (*Config, error) {
 	flag.UintVar(&cfg.WatchdogInterval, "watchdoginterval", defaultWatchdogIntervalValue, "watchdog interval in seconds (0 to disable)")
 	flag.StringVar(&cfg.ProxySocketEndpoint, "proxysocketendpoint", defaultProxySocketEndpointValue, "unix socket endpoint (if set, used instead of the TCP listener)")
 	flag.UintVar(&endpointFileMode, "proxysocketendpointfilemode", defaultProxySocketEndpointFileModeValue, "set the file mode of the unix socket endpoint")
+	flag.UintVar(&cfg.MaxInspectedBodySize, "maxinspectedbodysize", defaultMaxInspectedBodySizeValue, "largest request body in bytes that is read to look for bind mounts; larger requests are refused")
+	flag.UintVar(&cfg.DockerRequestTimeout, "dockerrequesttimeout", defaultDockerRequestTimeoutValue, "maximum time in seconds for one Docker API request of the per-container socket manager")
 	flag.StringVar(&allowBindMountFromString, "allowbindmountfrom", defaultAllowBindMountFromValue, "allowed directories for bind mounts (comma-separated)")
 	flag.StringVar(&dockerLabelPrefix, "dockerlabelprefix", defaultDockerLabelPrefixValue, "prefix before .allow. in Docker container allowlist labels")
 	flag.StringVar(&cfg.AllowListSocketDir, "allowlistsocketdir", defaultAllowListSocketDirValue, "directory in which a unix socket per labelled container is created (requires -proxysocketendpoint)")
@@ -231,6 +250,12 @@ func InitConfig() (*Config, error) {
 	}
 	if cfg.ShutdownGraceTime > math.MaxInt {
 		return nil, fmt.Errorf("shutdowngracetime has to be smaller than %d", math.MaxInt) // this maximum value has no practical significance
+	}
+	if cfg.MaxInspectedBodySize < 1 || cfg.MaxInspectedBodySize > math.MaxInt32 {
+		return nil, fmt.Errorf("maxinspectedbodysize has to be between 1 and %d", math.MaxInt32)
+	}
+	if cfg.DockerRequestTimeout < 1 || cfg.DockerRequestTimeout > 86400 {
+		return nil, errors.New("dockerrequesttimeout has to be between 1 and 86400 seconds")
 	}
 	if cfg.WatchdogInterval > math.MaxInt {
 		return nil, fmt.Errorf("watchdoginterval has to be smaller than %d", math.MaxInt) // this maximum value has no practical significance
@@ -274,8 +299,15 @@ func InitConfig() (*Config, error) {
 			return nil, fmt.Errorf("allowlistsocketdir must be an absolute path: %q", cfg.AllowListSocketDir)
 		}
 		cfg.AllowListSocketDir = filepath.Clean(cfg.AllowListSocketDir)
+		// A relative endpoint cannot be compared with the (absolute) directory, so make it absolute
+		// here; the listener, the overlap check and the mount protection all use this path.
+		endpoint, err := filepath.Abs(cfg.ProxySocketEndpoint)
+		if err != nil {
+			return nil, fmt.Errorf("proxysocketendpoint %q: %w", cfg.ProxySocketEndpoint, err)
+		}
+		cfg.ProxySocketEndpoint = endpoint
 		// the default socket must not be where a per-container socket or directory could replace it
-		if rel, err := filepath.Rel(cfg.AllowListSocketDir, filepath.Clean(cfg.ProxySocketEndpoint)); err == nil && rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
+		if rel, err := filepath.Rel(cfg.AllowListSocketDir, cfg.ProxySocketEndpoint); err != nil || (rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator))) {
 			return nil, fmt.Errorf("proxysocketendpoint %q must not be inside allowlistsocketdir %q: use separate directories", cfg.ProxySocketEndpoint, cfg.AllowListSocketDir)
 		}
 	}

@@ -80,6 +80,7 @@ type allowListSockets struct {
 	logJSON           bool
 	defaultBindMounts []string      // global -allowbindmountfrom, inherited by sockets whose labels set none
 	reserved          string        // the default endpoint (-proxysocketendpoint), which must never be inside dir
+	requestTimeout    time.Duration // limit for one Docker request that is not the event stream
 	retryInterval     time.Duration // wait before reconnecting to Docker after an error
 	sweepInterval     time.Duration // how often to remove directories of containers that no longer exist
 
@@ -97,6 +98,7 @@ func newAllowListSockets(cfg *config.Config) *allowListSockets {
 		logJSON:           cfg.LogJSON,
 		defaultBindMounts: cfg.AllowLists.Default.AllowedBindMounts,
 		reserved:          cfg.ProxySocketEndpoint,
+		requestTimeout:    time.Duration(cfg.DockerRequestTimeout) * time.Second,
 		retryInterval:     allowListSocketRetryInterval,
 		sweepInterval:     allowListSweepInterval,
 		byName:            make(map[string]*allowListSocket),
@@ -176,7 +178,7 @@ func (ps *allowListSockets) runOnce(ctx context.Context) error {
 		case <-ctx.Done():
 			return nil
 		case <-sweep.C:
-			if containers, err := dockerClient.ContainerList(ctx, container.ListOptions{All: true}); err != nil {
+			if containers, err := ps.listContainers(ctx, dockerClient, container.ListOptions{All: true}); err != nil {
 				slog.Warn("allowlist sockets: cannot clean up directories of destroyed containers", "error", err)
 			} else {
 				ps.sweep(containers)
@@ -208,7 +210,7 @@ func (ps *allowListSockets) runOnce(ctx context.Context) error {
 
 // reconcile creates sockets for all existing containers with allow labels and removes the others.
 func (ps *allowListSockets) reconcile(ctx context.Context, dockerClient *client.Client) error {
-	containers, err := dockerClient.ContainerList(ctx, container.ListOptions{All: true})
+	containers, err := ps.listContainers(ctx, dockerClient, container.ListOptions{All: true})
 	if err != nil {
 		return err
 	}
@@ -256,7 +258,7 @@ func (ps *allowListSockets) reconcile(ctx context.Context, dockerClient *client.
 func (ps *allowListSockets) syncContainer(ctx context.Context, dockerClient *client.Client, id string) error {
 	filter := filters.NewArgs()
 	filter.Add("id", id)
-	containers, err := dockerClient.ContainerList(ctx, container.ListOptions{All: true, Filters: filter})
+	containers, err := ps.listContainers(ctx, dockerClient, container.ListOptions{All: true, Filters: filter})
 	if err != nil {
 		return err
 	}
@@ -276,15 +278,23 @@ func (ps *allowListSockets) syncContainer(ctx context.Context, dockerClient *cli
 		return nil
 	}
 	return ps.ensureChecked(allowList, func(previous string) (bool, error) {
-		return containerExists(ctx, dockerClient, previous)
+		return ps.containerExists(ctx, dockerClient, previous)
 	})
 }
 
+// listContainers lists containers with a deadline, so that a Docker that accepts the request but
+// does not answer cannot stall the event loop (the event stream has its own, longer-lived context).
+func (ps *allowListSockets) listContainers(ctx context.Context, dockerClient *client.Client, opts container.ListOptions) ([]container.Summary, error) {
+	ctx, cancel := context.WithTimeout(ctx, ps.requestTimeout)
+	defer cancel()
+	return dockerClient.ContainerList(ctx, opts)
+}
+
 // containerExists reports whether Docker still has a container with exactly this ID.
-func containerExists(ctx context.Context, dockerClient *client.Client, id string) (bool, error) {
+func (ps *allowListSockets) containerExists(ctx context.Context, dockerClient *client.Client, id string) (bool, error) {
 	filter := filters.NewArgs()
 	filter.Add("id", id)
-	containers, err := dockerClient.ContainerList(ctx, container.ListOptions{All: true, Filters: filter})
+	containers, err := ps.listContainers(ctx, dockerClient, container.ListOptions{All: true, Filters: filter})
 	if err != nil {
 		return false, err
 	}
@@ -334,17 +344,31 @@ func (ps *allowListSockets) ensureChecked(allowList config.AllowList, exists fun
 			delete(ps.byName, name)
 		} else {
 			// A different container took over this name. Never hand its allowlist to the old
-			// container, which may still have this directory mounted: remove the socket and the
-			// directory itself. A bind mount follows the directory, not its path, so the old
-			// container is left with a deleted, empty directory and the new one gets a fresh one.
-			// The old entry stays until the directory is gone, so a failed removal is retried
-			// before anything is published in it.
+			// container: close its socket. If the old container is gone, keep the directory: the
+			// new container may have mounted it already (Docker does not wait for us), and
+			// removing it would leave that container with a deleted directory. If the old
+			// container still exists (renamed, say), it may still have the directory mounted, so
+			// the directory itself is removed: a bind mount follows the directory, not its path,
+			// so the old container is left with a deleted, empty directory and the new one gets
+			// a fresh one. The old entry stays until this is done, so a failure is retried before
+			// anything is published in the directory.
+			living := true
+			if exists != nil {
+				var err error
+				if living, err = exists(existing.id); err != nil {
+					return fmt.Errorf("cannot tell whether the previous container of %q still exists: %w", name, err)
+				}
+			}
 			existing.close()
-			if err := os.RemoveAll(dir); err != nil {
-				return fmt.Errorf("cannot replace the directory of the previous container named %q: %w", name, err)
+			if living {
+				if err := os.RemoveAll(dir); err != nil {
+					return fmt.Errorf("cannot replace the directory of the previous container named %q: %w", name, err)
+				}
+				slog.Warn("allowlist socket replaced, a new container took the name: a container that was already started before this still has the old directory mounted and must be restarted", "container", name)
+			} else {
+				slog.Info("allowlist socket replaced, a new container took the name of a removed one", "container", name)
 			}
 			delete(ps.byName, name)
-			slog.Warn("allowlist socket replaced, a new container took the name: a container that was already started before this still has the old directory mounted and must be restarted", "container", name)
 		}
 	} else if err := replaceDirectoryOfLivingPreviousOwner(base, name, allowList.ID, exists); err != nil {
 		return err
@@ -474,28 +498,45 @@ func (ps *allowListSockets) checkBaseDir() (string, error) {
 			return "", err
 		}
 	}
+	// Check the resolved path, which is the one that is used, and also the path as configured:
+	// if it goes through a symlink, whoever can write to the directory holding that symlink
+	// could point it elsewhere. Symlinks through safe directories stay possible.
+	if ps.base == "" {
+		if err := ps.checkChain(ps.dir); err != nil {
+			return "", err
+		}
+	}
+	if err := ps.checkChain(resolved); err != nil {
+		return "", err
+	}
+	ps.base = resolved
+	return resolved, nil
+}
+
+// checkChain checks dir and every directory above it (see checkBaseDir). dir itself must belong
+// to the user running socket-proxy.
+func (ps *allowListSockets) checkChain(start string) error {
 	euid := uint32(os.Geteuid()) // #nosec G115 -- a uid is never negative
-	for dir, first := resolved, true; ; dir, first = filepath.Dir(dir), false {
+	for dir, first := start, true; ; dir, first = filepath.Dir(dir), false {
 		fi, err := os.Stat(dir)
 		if err != nil {
-			return "", err
+			return err
 		}
 		st, ok := fi.Sys().(*syscall.Stat_t)
 		if !ok {
-			return "", errors.New("cannot determine the owner of " + dir)
+			return errors.New("cannot determine the owner of " + dir)
 		}
 		if first && st.Uid != euid {
-			return "", fmt.Errorf("%s is owned by uid %d, not by the user running socket-proxy (uid %d)", dir, st.Uid, euid)
+			return fmt.Errorf("%s is owned by uid %d, not by the user running socket-proxy (uid %d)", dir, st.Uid, euid)
 		}
 		if st.Uid != euid && st.Uid != 0 {
-			return "", fmt.Errorf("parent directory %s is owned by uid %d, who could replace %s", dir, st.Uid, ps.dir)
+			return fmt.Errorf("parent directory %s is owned by uid %d, who could replace %s", dir, st.Uid, ps.dir)
 		}
 		if fi.Mode().Perm()&0o022 != 0 && fi.Mode()&os.ModeSticky == 0 {
-			return "", fmt.Errorf("%s is writable by group or others (mode %o); restrict it to the user running socket-proxy", dir, fi.Mode().Perm())
+			return fmt.Errorf("%s is writable by group or others (mode %o); restrict it to the user running socket-proxy", dir, fi.Mode().Perm())
 		}
 		if dir == filepath.Dir(dir) {
-			ps.base = resolved
-			return resolved, nil
+			return nil
 		}
 	}
 }
@@ -507,12 +548,16 @@ func (ps *allowListSockets) checkReserved(base string) error {
 	if ps.reserved == "" {
 		return nil
 	}
-	parent := filepath.Dir(ps.reserved)
+	reserved, err := filepath.Abs(ps.reserved)
+	if err != nil {
+		return err
+	}
+	parent := filepath.Dir(reserved)
 	if resolved, err := filepath.EvalSymlinks(parent); err == nil {
 		parent = resolved
 	}
-	endpoint := filepath.Join(parent, filepath.Base(ps.reserved))
-	if rel, err := filepath.Rel(base, endpoint); err == nil && rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
+	endpoint := filepath.Join(parent, filepath.Base(reserved))
+	if rel, err := filepath.Rel(base, endpoint); err != nil || (rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator))) {
 		return fmt.Errorf("the default socket %s is inside the allowlist socket directory %s: use separate directories", ps.reserved, ps.dir)
 	}
 	return nil

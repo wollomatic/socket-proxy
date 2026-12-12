@@ -3,6 +3,7 @@ package main
 import (
 	"bytes"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -314,9 +315,20 @@ func validateBindMountSource(allowedBindMounts []string, source string) error {
 	return fmt.Errorf("bind mount source directory not allowed: %s", source)
 }
 
+// maxInspectedBodySize limits the request bodies that are read into memory to look for mounts.
+// main sets it from -maxinspectedbodysize.
+var maxInspectedBodySize int64 = 4 << 20
+
+var errBodyTooLarge = errors.New("request body too large to inspect")
+
 // readAndRestoreBody reads the request body and restores it for further processing.
 func readAndRestoreBody(r *http.Request) ([]byte, error) {
-	body, err := io.ReadAll(r.Body)
+	// Read at most maxInspectedBodySize bytes: the body is held in memory, and a legitimate
+	// create or update request is far smaller than this.
+	body, err := io.ReadAll(io.LimitReader(r.Body, maxInspectedBodySize+1))
+	if err == nil && int64(len(body)) > maxInspectedBodySize {
+		return nil, errBodyTooLarge
+	}
 	if err != nil {
 		return nil, fmt.Errorf("failed to read request body: %w", err)
 	}
