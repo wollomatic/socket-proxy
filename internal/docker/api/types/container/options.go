@@ -9,5 +9,6 @@ import "github.com/wollomatic/socket-proxy/internal/docker/api/types/filters"
 
 // ListOptions holds parameters to list containers with.
 type ListOptions struct {
+	All     bool // include stopped containers
 	Filters filters.Args
 }

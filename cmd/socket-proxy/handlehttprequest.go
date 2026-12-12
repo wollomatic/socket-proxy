@@ -20,6 +20,12 @@ func handleHTTPRequest(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	serveWithAllowList(w, r, allowList)
+}
+
+// serveWithAllowList checks the request against the given allowlist and,
+// if allowed, sends it to the proxy.
+func serveWithAllowList(w http.ResponseWriter, r *http.Request, allowList config.AllowList) {
 	allowed, exists := allowList.AllowedRequests[r.Method]
 	if !exists { // method not in map -> not allowed
 		communicateBlockedRequest(w, r, "method not allowed", http.StatusMethodNotAllowed)
@@ -30,9 +36,19 @@ func handleHTTPRequest(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	// Whatever the allowlist says, nobody may mount the socket directories: with a socket in hand,
+	// a client would be using somebody else's allowlist. Volumes of other containers are refused too,
+	// because they bring along that container's mount of its socket directory.
+	if socketMountGuard != nil {
+		if err := checkMountSources(r, socketMountGuard.check); err != nil {
+			communicateBlockedRequest(w, r, "bind mount restriction: "+err.Error(), mountCheckStatus(err))
+			return
+		}
+	}
+
 	// check bind mount restrictions
 	if err := checkBindMountRestrictions(allowList.AllowedBindMounts, r); err != nil {
-		communicateBlockedRequest(w, r, "bind mount restriction: "+err.Error(), http.StatusForbidden)
+		communicateBlockedRequest(w, r, "bind mount restriction: "+err.Error(), mountCheckStatus(err))
 		return
 	}
 
@@ -144,4 +160,12 @@ func sendHTTPError(w http.ResponseWriter, status int) {
 func communicateBlockedRequest(w http.ResponseWriter, r *http.Request, reason string, status int) {
 	slog.Warn("blocked request", "reason", reason, "method", r.Method, "URL", r.URL, "client", r.RemoteAddr, "response", status) // #nosec G706 - structured logging (slog) safely encodes values
 	sendHTTPError(w, status)
+}
+
+// mountCheckStatus is the HTTP status for a request that the mount checks refused.
+func mountCheckStatus(err error) int {
+	if errors.Is(err, errBodyTooLarge) {
+		return http.StatusRequestEntityTooLarge
+	}
+	return http.StatusForbidden
 }
