@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"io"
 	"net"
 	"net/http"
@@ -563,7 +564,7 @@ func TestEnsureCreatesSocketPrivately(t *testing.T) {
 	if !slices.Equal(names, []string{ownerFilePrefix + "svc", "svc"}) {
 		t.Errorf("only the container directory and the record of its owner may be left in the base directory, got %v", names)
 	}
-	if got := readOwner(base, "svc"); got != "id" {
+	if got, _ := readOwner(base, "svc"); got != "id" {
 		t.Errorf("owner of the directory = %q, want %q", got, "id")
 	}
 }
@@ -992,7 +993,7 @@ func TestRestartKeepsDirectoryWhenPreviousOwnerIsGone(t *testing.T) {
 	if _, err := os.Stat(keep); err != nil {
 		t.Errorf("the directory must be kept when the previous owner no longer exists: %v", err)
 	}
-	if got := readOwner(base, "svc"); got != "bbbb2222bbbb2222" {
+	if got, _ := readOwner(base, "svc"); got != "bbbb2222bbbb2222" {
 		t.Errorf("owner = %q, want the new container", got)
 	}
 }
@@ -1036,7 +1037,140 @@ func TestRestartReplacesDirectoryOfLivingPreviousOwner(t *testing.T) {
 	if !socketExists(base, "svc") {
 		t.Error("the new container must have a socket")
 	}
-	if got := readOwner(base, "svc"); got != "bbbb2222bbbb2222" {
+	if got, _ := readOwner(base, "svc"); got != "bbbb2222bbbb2222" {
 		t.Errorf("owner = %q, want the new container", got)
+	}
+}
+
+// The default endpoint must not be replaceable by a per-container socket or directory.
+func TestEnsureRefusesDirectoryContainingDefaultEndpoint(t *testing.T) {
+	base := filepath.Join(t.TempDir(), "p")
+	if err := os.MkdirAll(filepath.Join(base, "web"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	ps := testAllowListSockets(base, "/nonexistent", nil)
+	ps.reserved = filepath.Join(base, "web", allowListSocketName)
+	t.Cleanup(ps.shutdown)
+	if err := ps.ensure(allowGET("id", "web", "/info")); err == nil || !strings.Contains(err.Error(), "inside") {
+		t.Fatalf("want an error about the default socket being inside the directory, got %v", err)
+	}
+}
+
+// An owner record that exists but cannot be read is not the same as no record.
+func TestEnsureUnreadableOwnerRecordBlocksPublishing(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("root can read any file")
+	}
+	base := filepath.Join(t.TempDir(), "p")
+	ps := testAllowListSockets(base, "/nonexistent", nil)
+	t.Cleanup(ps.shutdown)
+	if err := ps.ensure(allowGET("id", "svc", "/info")); err != nil {
+		t.Fatal(err)
+	}
+	ps.remove("svc", false)
+	rec := ownerFile(base, "svc")
+	if err := os.Chmod(rec, 0); err != nil {
+		t.Fatal(err)
+	}
+	if err := ps.ensure(allowGET("other", "svc", "/info")); err == nil {
+		t.Fatal("an unreadable owner record must not allow the directory to be reused")
+	}
+	if socketExists(base, "svc") {
+		t.Error("nothing may be published while ownership cannot be checked")
+	}
+	if err := os.Chmod(rec, 0o600); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// The owner check also applies when the first sight of a name is a Docker event, not a reconcile.
+func TestEnsureCheckedReplacesDirectoryOfLivingPreviousOwner(t *testing.T) {
+	base := filepath.Join(t.TempDir(), "p")
+	ps := testAllowListSockets(base, "/nonexistent", nil)
+	if err := ps.ensure(allowGET("old", "svc", "/info")); err != nil {
+		t.Fatal(err)
+	}
+	keep := filepath.Join(base, "svc", "keep")
+	if err := os.WriteFile(keep, []byte("x"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	ps.shutdown()
+
+	ps2 := testAllowListSockets(base, "/nonexistent", nil) // a restarted proxy has an empty registry
+	t.Cleanup(ps2.shutdown)
+	failing := func(string) (bool, error) { return false, errors.New("docker down") }
+	if err := ps2.ensureChecked(allowGET("new", "svc", "/info"), failing); err == nil {
+		t.Fatal("when the previous owner cannot be looked up, nothing may be published")
+	}
+	if _, err := os.Stat(keep); err != nil || socketExists(base, "svc") {
+		t.Fatal("a failed lookup must leave the directory alone and publish nothing")
+	}
+	living := func(string) (bool, error) { return true, nil }
+	if err := ps2.ensureChecked(allowGET("new", "svc", "/info"), living); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(keep); err == nil {
+		t.Error("the directory of a living previous owner must be replaced")
+	}
+}
+
+// Dropping a socket because the container was renamed or went away must not release the record
+// that protects the directory; only the destruction of the container does.
+func TestRemoveKeepsOwnerRecordUnlessForgotten(t *testing.T) {
+	base := filepath.Join(t.TempDir(), "p")
+	ps := testAllowListSockets(base, "/nonexistent", nil)
+	t.Cleanup(ps.shutdown)
+	if err := ps.ensure(allowGET("a", "svc", "/info")); err != nil {
+		t.Fatal(err)
+	}
+	ps.remove("svc", false)
+	if got, _ := readOwner(base, "svc"); got != "a" {
+		t.Fatalf("owner record after pruning = %q, want it kept", got)
+	}
+	if err := ps.ensure(allowGET("a", "svc", "/info")); err != nil {
+		t.Fatal(err)
+	}
+	ps.removeByID("a")
+	if got, _ := readOwner(base, "svc"); got != "" {
+		t.Fatalf("owner record after destroy = %q, want it gone", got)
+	}
+}
+
+// If the old directory cannot be removed, the takeover stays pending and nothing is published.
+func TestEnsureTakeoverRetriesAfterFailedRemoval(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("root ignores directory permissions")
+	}
+	base := filepath.Join(t.TempDir(), "p")
+	ps := testAllowListSockets(base, "/nonexistent", nil)
+	t.Cleanup(ps.shutdown)
+	if err := ps.ensure(allowGET("a", "svc", "/info")); err != nil {
+		t.Fatal(err)
+	}
+	dir := filepath.Join(base, "svc")
+	sub := filepath.Join(dir, "sub")
+	if err := os.Mkdir(sub, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(sub, "f"), nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(sub, 0o500); err != nil { // its entries cannot be removed
+		t.Fatal(err)
+	}
+	defer os.Chmod(sub, 0o700)
+	for i := 0; i < 2; i++ { // the second attempt must not skip the takeover
+		if err := ps.ensure(allowGET("b", "svc", "/version")); err == nil {
+			t.Fatalf("attempt %d: takeover must fail while the old directory cannot be removed", i+1)
+		}
+		if socketExists(base, "svc") {
+			t.Fatalf("attempt %d: nothing may be published in the old directory", i+1)
+		}
+	}
+	if err := os.Chmod(sub, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := ps.ensure(allowGET("b", "svc", "/version")); err != nil {
+		t.Fatalf("takeover must succeed once the directory can be removed: %v", err)
 	}
 }

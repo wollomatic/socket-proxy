@@ -274,6 +274,10 @@ func InitConfig() (*Config, error) {
 			return nil, fmt.Errorf("allowlistsocketdir must be an absolute path: %q", cfg.AllowListSocketDir)
 		}
 		cfg.AllowListSocketDir = filepath.Clean(cfg.AllowListSocketDir)
+		// the default socket must not be where a per-container socket or directory could replace it
+		if rel, err := filepath.Rel(cfg.AllowListSocketDir, filepath.Clean(cfg.ProxySocketEndpoint)); err == nil && rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
+			return nil, fmt.Errorf("proxysocketendpoint %q must not be inside allowlistsocketdir %q: use separate directories", cfg.ProxySocketEndpoint, cfg.AllowListSocketDir)
+		}
 	}
 
 	// compile regexes for default allowed requests

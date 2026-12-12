@@ -121,6 +121,8 @@ func TestInitConfig_AllowListSocketDir(t *testing.T) {
 		{name: "path is cleaned", args: []string{"-proxysocketendpoint=/run/sp.sock", "-allowlistsocketdir=/run/x/../sp/"}, want: "/run/sp"},
 		{name: "env var", env: "/run/from-env", args: []string{"-proxysocketendpoint=/run/sp.sock"}, want: "/run/from-env"},
 		{name: "flag overrides env", env: "/run/from-env", args: []string{"-proxysocketendpoint=/run/sp.sock", "-allowlistsocketdir=/run/from-flag"}, want: "/run/from-flag"},
+		{name: "default socket inside the directory", args: []string{"-proxysocketendpoint=/run/sp/web/docker.sock", "-allowlistsocketdir=/run/sp"}, wantErr: true},
+		{name: "default socket next to the directory", args: []string{"-proxysocketendpoint=/run/sp-default/docker.sock", "-allowlistsocketdir=/run/sp"}, want: "/run/sp"},
 		{name: "requires unix socket mode", args: []string{"-allowlistsocketdir=/run/sp"}, wantErr: true},
 		{name: "must be absolute", args: []string{"-proxysocketendpoint=/run/sp.sock", "-allowlistsocketdir=run/sp"}, wantErr: true},
 	}
