@@ -299,18 +299,19 @@ networks:
 ### Examining the API calls of the client application
 
 To log the API calls of the client application, set the log level (`-loglevel` or `SP_LOGLEVEL`) to `DEBUG` and allow all requests. Then, you can examine the log output to determine which requests the client application makes. Allowing all requests can be done by setting the following parameters:
-```
-- '-loglevel=debug'
-- '-allowGET=.*'
-- '-allowHEAD=.*'
-- '-allowPOST=.*'
-- '-allowPUT=.*'
-- '-allowPATCH=.*'
-- '-allowDELETE=.*'
-- '-allowCONNECT=.*'
-- '-allowTRACE=.*'
-- '-allowOPTIONS=.*'
-```
+
+| Command Parameter | Environment Variable | Label (network only) | Default Value |
+| ----------------- | -------------------- | ------- | ------------- |
+| `- '-loglevel=debug'` | `- SP_LOGLEVEL=DEBUG` | `not applicable` | `INFO` |
+| `- '-allowGET=.*'` | `- SP_ALLOW_GET=.*` | `- 'socket-proxy.allow.get=.*'` | (not set) |
+| `- '-allowHEAD=.*'` | `- SP_ALLOW_HEAD=.*` | `- 'socket-proxy.allow.head=.*'` | (not set) |
+| `- '-allowPOST=.*'` | `- SP_ALLOW_POST=.*` | `- 'socket-proxy.allow.post=.*'` | (not set) |
+| `- '-allowPUT=.*'` | `- SP_ALLOW_PUT=.*` | `- 'socket-proxy.allow.put=.*'` | (not set) |
+| `- '-allowPATCH=.*'` | `- SP_ALLOW_PATCH=.*` | `- 'socket-proxy.allow.patch=.*'` | (not set) |
+| `- '-allowDELETE=.*'` | `- SP_ALLOW_DELETE=.*` | `- 'socket-proxy.allow.delete=.*'` | (not set) |
+| `- '-allowCONNECT=.*'` | `- SP_ALLOW_CONNECT=.*` | `- 'socket-proxy.allow.connect=.*'` | (not set) |
+| `- '-allowTRACE=.*'` | `- SP_ALLOW_TRACE=.*` | `- 'socket-proxy.allow.trace=.*'` | (not set) |
+| `- '-allowOPTIONS=.*'` | `- SP_ALLOW_OPTIONS=.*` | `- 'socket-proxy.allow.options=.*'` | (not set) |
 
 ### All parameters and environment variables
 
