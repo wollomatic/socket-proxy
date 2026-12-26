@@ -300,8 +300,8 @@ networks:
 
 To log the API calls of the client application, set the log level (`-loglevel` or `SP_LOGLEVEL`) to `DEBUG` and allow all requests. Then, you can examine the log output to determine which requests the client application makes. Allowing all requests can be done by setting the following parameters:
 
-| Command&nbsp;Parameter | Environment&nbsp;Variable | Label<br>configuration required - See [Setting Up Per Container Allowlists](#setting-up-per-container-allowlists) | Default&nbsp;Value |
-| ----------------- | -------------------- | ------- | ------------- |
+| Command&nbsp;Parameter       | Environment&nbsp;Variable      | Label<br>configuration required - See [Setting Up Per Container Allowlists](#setting-up-per-container-allowlists) | Default&nbsp;Value |
+| ---------------------------- | ---------------------------- | ------- | ------------- |
 | `- '-loglevel=debug'` | `- SP_LOGLEVEL=DEBUG` | `not applicable` | `INFO` |
 | `- '-allowGET=.*'` | `- SP_ALLOW_GET=.*` | `- 'socket-proxy.allow.get=.*'` | (not set) |
 | `- '-allowHEAD=.*'` | `- SP_ALLOW_HEAD=.*` | `- 'socket-proxy.allow.head=.*'` | (not set) |
