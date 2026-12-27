@@ -500,3 +500,21 @@ func extractLabelData(cntr container.Summary) (map[string][]*regexp.Regexp, []st
 	}
 	return allowedRequests, allowedBindMounts, nil
 }
+
+// ContainerAllowList builds the allowlist declared by a container's
+// socket-proxy labels. The boolean is false if the container declares none.
+func ContainerAllowList(cntr container.Summary) (AllowList, bool, error) {
+	allowedRequests, allowedBindMounts, err := extractLabelData(cntr)
+	if err != nil {
+		return AllowList{}, false, err
+	}
+	if len(allowedRequests) == 0 && len(allowedBindMounts) == 0 {
+		return AllowList{}, false, nil
+	}
+	return AllowList{
+		ID:                cntr.ID,
+		ContainerName:     containerName(cntr),
+		AllowedRequests:   allowedRequests,
+		AllowedBindMounts: allowedBindMounts,
+	}, true, nil
+}

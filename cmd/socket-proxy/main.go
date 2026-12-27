@@ -105,6 +105,23 @@ func main() {
 		},
 	}
 
+	// Per-container unix sockets: validate the directory and install the mount guard before any
+	// request can be served, so no request ever reaches the handler without the guard.
+	var allowListSocks *allowListSockets
+	if cfg.AllowListSocketDir != "" {
+		allowListSocks = newAllowListSockets(cfg)
+		if err := allowListSocks.validate(); err != nil {
+			slog.Error("allowlistsocketdir cannot be used", "error", err)
+			os.Exit(1)
+		}
+		socketMountGuard = newMountGuard(
+			[]string{cfg.AllowListSocketDir, allowListSocks.resolvedDir()},
+			[]string{cfg.ProxySocketEndpoint, resolveFilePath(cfg.ProxySocketEndpoint)},
+		)
+	}
+
+	maxInspectedBodySize = int64(cfg.MaxInspectedBodySize)
+
 	var l net.Listener
 	if cfg.ProxySocketEndpoint != "" {
 		if _, err = os.Stat(cfg.ProxySocketEndpoint); err == nil {
@@ -145,6 +162,15 @@ func main() {
 
 	slog.Info("socket-proxy running and listening...")
 
+	// start following Docker for the per-container unix sockets (validated and guarded above)
+	allowListSocksCancel := func() {} // stops following Docker; called at shutdown, because os.Exit skips deferred calls
+	if allowListSocks != nil {
+		var allowListSocksCtx context.Context
+		allowListSocksCtx, allowListSocksCancel = context.WithCancel(context.Background())
+		go allowListSocks.run(allowListSocksCtx)
+		slog.Info("per-container unix sockets enabled", "allowlistsocketdir", cfg.AllowListSocketDir)
+	}
+
 	// start the watchdog if configured
 	if cfg.WatchdogInterval > 0 {
 		go startSocketWatchdog(cfg.SocketPath, int64(cfg.WatchdogInterval), cfg.StopOnWatchdog, internalQuit) // #nosec G115 - we validated the integer size in config.go
@@ -169,8 +195,27 @@ func main() {
 	// Try to shut down gracefully
 	ctx, cancel := context.WithTimeout(context.Background(), time.Duration(int64(cfg.ShutdownGraceTime))*time.Second) // #nosec G115 - we validated the integer size in config.go
 	defer cancel()
+	// the per-container sockets get the same grace time as the main server, and drain at the same time
+	allowListSocksCancel()
+	var allowListSocksDone chan struct{}
+	if allowListSocks != nil {
+		allowListSocksDone = make(chan struct{})
+		go func() {
+			allowListSocks.shutdownGracefully(ctx)
+			close(allowListSocksDone)
+		}()
+	}
 	if err := srv.Shutdown(ctx); err != nil {
 		slog.Warn("timeout stopping server", "error", err)
+	}
+	if allowListSocksDone != nil {
+		// wait for the per-container sockets, but not longer than the grace time: the manager may
+		// be held up by a slow filesystem operation that no context can interrupt
+		select {
+		case <-allowListSocksDone:
+		case <-ctx.Done():
+			slog.Warn("timeout stopping per-container sockets")
+		}
 	}
 	slog.Info("shutdown finished - exiting", "exit code", exitCode)
 	os.Exit(exitCode)

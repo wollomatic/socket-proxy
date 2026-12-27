@@ -3,6 +3,7 @@ package main
 import (
 	"bytes"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -141,14 +142,17 @@ func hasMountOption(options string, wanted string) bool {
 	return false
 }
 
-func validateDriverDeviceSource(allowedBindMounts []string, device string) error {
+// sourceCheck decides whether a host path may be used as the source of a bind mount.
+type sourceCheck func(source string) error
+
+func validateDriverDeviceSource(check sourceCheck, device string) error {
 	if device == "" {
 		return nil
 	}
 	if !strings.HasPrefix(device, "/") {
 		return fmt.Errorf("local volume driver bind device must be an absolute path: %s", device)
 	}
-	return validateBindMountSource(allowedBindMounts, device)
+	return check(device)
 }
 
 // checkBindMountRestrictions checks if bind mounts in the request are allowed.
@@ -157,7 +161,12 @@ func checkBindMountRestrictions(allowedBindMounts []string, r *http.Request) err
 	if len(allowedBindMounts) == 0 {
 		return nil
 	}
+	return checkMountSources(r, func(source string) error { return validateBindMountSource(allowedBindMounts, source) })
+}
 
+// checkMountSources runs check on every host path that the request would bind into a container
+// or volume. Requests that cannot mount anything pass.
+func checkMountSources(r *http.Request, check sourceCheck) error {
 	if r.Method != http.MethodPost {
 		return nil
 	}
@@ -167,26 +176,26 @@ func checkBindMountRestrictions(allowedBindMounts []string, r *http.Request) err
 	switch {
 	case len(pathParts) >= 4 && pathParts[2] == "containers" && pathParts[3] == "create":
 		// Container creation: /vX.xx/containers/create
-		return checkContainer(allowedBindMounts, r)
+		return checkContainer(check, r)
 	case len(pathParts) >= 5 && pathParts[2] == "containers" && pathParts[4] == "update":
 		// Container update: /vX.xx/containers/{id}/update
-		return checkContainer(allowedBindMounts, r)
+		return checkContainer(check, r)
 	case len(pathParts) >= 4 && pathParts[2] == "services" && pathParts[3] == "create":
 		// Service creation: /vX.xx/services/create
-		return checkService(allowedBindMounts, r)
+		return checkService(check, r)
 	case len(pathParts) >= 5 && pathParts[2] == "services" && pathParts[4] == "update":
 		// Service update: /vX.xx/services/{id}/update
-		return checkService(allowedBindMounts, r)
+		return checkService(check, r)
 	case len(pathParts) >= 4 && pathParts[2] == "volumes" && pathParts[3] == "create":
 		// Volume creation: /vX.xx/volumes/create
-		return checkVolumeCreate(allowedBindMounts, r)
+		return checkVolumeCreate(check, r)
 	default:
 		return nil
 	}
 }
 
 // checkContainer checks bind mounts in container creation requests.
-func checkContainer(allowedBindMounts []string, r *http.Request) error {
+func checkContainer(check sourceCheck, r *http.Request) error {
 	body, err := readAndRestoreBody(r)
 	if err != nil {
 		return err
@@ -197,11 +206,11 @@ func checkContainer(allowedBindMounts []string, r *http.Request) error {
 		return fmt.Errorf("failed to parse container request: %w", err)
 	}
 
-	return checkHostConfigBindMounts(allowedBindMounts, req.HostConfig)
+	return checkHostConfigBindMounts(check, req.HostConfig)
 }
 
 // checkService checks bind mounts in service creation requests.
-func checkService(allowedBindMounts []string, r *http.Request) error {
+func checkService(check sourceCheck, r *http.Request) error {
 	body, err := readAndRestoreBody(r)
 	if err != nil {
 		return err
@@ -216,7 +225,7 @@ func checkService(allowedBindMounts []string, r *http.Request) error {
 		return nil // No container spec, nothing to check.
 	}
 	return checkHostConfigBindMounts(
-		allowedBindMounts,
+		check,
 		&containerHostConfig{
 			Mounts: req.TaskTemplate.ContainerSpec.Mounts,
 		},
@@ -224,7 +233,7 @@ func checkService(allowedBindMounts []string, r *http.Request) error {
 }
 
 // checkVolumeCreate checks local-driver bind options in volume creation requests.
-func checkVolumeCreate(allowedBindMounts []string, r *http.Request) error {
+func checkVolumeCreate(check sourceCheck, r *http.Request) error {
 	body, err := readAndRestoreBody(r)
 	if err != nil {
 		return err
@@ -236,21 +245,21 @@ func checkVolumeCreate(allowedBindMounts []string, r *http.Request) error {
 	}
 
 	device := localDriverDeviceSource(&mountDriver{Name: req.Driver, Options: req.DriverOpts})
-	return validateDriverDeviceSource(allowedBindMounts, device)
+	return validateDriverDeviceSource(check, device)
 }
 
 // checkHostConfigBindMounts checks bind mounts in HostConfig.
-func checkHostConfigBindMounts(allowedBindMounts []string, hostConfig *containerHostConfig) error {
+func checkHostConfigBindMounts(check sourceCheck, hostConfig *containerHostConfig) error {
 	if hostConfig == nil {
 		return nil // No HostConfig, nothing to check
 	}
 	if len(hostConfig.VolumesFrom) != 0 {
-		return fmt.Errorf("volumes-from is not allowed when bind mount restrictions are configured")
+		return fmt.Errorf("volumes-from is not allowed when bind mount restrictions or per-container sockets are configured")
 	}
 
 	// Check legacy Binds field
 	for _, bind := range hostConfig.Binds {
-		if err := validateBindMount(allowedBindMounts, bind); err != nil {
+		if err := checkBindSource(check, bind); err != nil {
 			return err
 		}
 	}
@@ -258,7 +267,7 @@ func checkHostConfigBindMounts(allowedBindMounts []string, hostConfig *container
 	// Check modern Mounts field
 	for _, mountItem := range hostConfig.Mounts {
 		if mountItem.Type == mountTypeBind {
-			if err := validateBindMountSource(allowedBindMounts, mountItem.Source); err != nil {
+			if err := check(mountItem.Source); err != nil {
 				return err
 			}
 		}
@@ -266,7 +275,7 @@ func checkHostConfigBindMounts(allowedBindMounts []string, hostConfig *container
 		// name, so validate its device the same way.
 		if mountItem.Type == mountTypeVolume {
 			device := driverDeviceSource(mountItem.VolumeOptions)
-			if err := validateDriverDeviceSource(allowedBindMounts, device); err != nil {
+			if err := validateDriverDeviceSource(check, device); err != nil {
 				return err
 			}
 		}
@@ -277,11 +286,16 @@ func checkHostConfigBindMounts(allowedBindMounts []string, hostConfig *container
 
 // validateBindMount validates a bind mount string in the format "source:target:options".
 func validateBindMount(allowedBindMounts []string, bind string) error {
+	return checkBindSource(func(source string) error { return validateBindMountSource(allowedBindMounts, source) }, bind)
+}
+
+// checkBindSource runs check on the source of a bind mount string in the format "source:target:options".
+func checkBindSource(check sourceCheck, bind string) error {
 	parts := strings.Split(bind, ":")
 	if len(parts) < 2 {
 		return fmt.Errorf("invalid bind mount format: %s", bind)
 	}
-	return validateBindMountSource(allowedBindMounts, parts[0])
+	return check(parts[0])
 }
 
 // validateBindMountSource checks if the source directory is allowed.
@@ -301,9 +315,20 @@ func validateBindMountSource(allowedBindMounts []string, source string) error {
 	return fmt.Errorf("bind mount source directory not allowed: %s", source)
 }
 
+// maxInspectedBodySize limits the request bodies that are read into memory to look for mounts.
+// main sets it from -maxinspectedbodysize.
+var maxInspectedBodySize int64 = 4 << 20
+
+var errBodyTooLarge = errors.New("request body too large to inspect")
+
 // readAndRestoreBody reads the request body and restores it for further processing.
 func readAndRestoreBody(r *http.Request) ([]byte, error) {
-	body, err := io.ReadAll(r.Body)
+	// Read at most maxInspectedBodySize bytes: the body is held in memory, and a legitimate
+	// create or update request is far smaller than this.
+	body, err := io.ReadAll(io.LimitReader(r.Body, maxInspectedBodySize+1))
+	if err == nil && int64(len(body)) > maxInspectedBodySize {
+		return nil, errBodyTooLarge
+	}
 	if err != nil {
 		return nil, fmt.Errorf("failed to read request body: %w", err)
 	}
