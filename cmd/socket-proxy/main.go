@@ -131,8 +131,13 @@ func main() {
 		}
 	}
 
+	protocol := http.Protocols{}
+	protocol.SetHTTP1(true)
+	protocol.SetUnencryptedHTTP2(true)
+	protocol.SetHTTP2(true)
 	srv := &http.Server{ // #nosec G112 -- intentionally do not time out the client
-		Handler: http.HandlerFunc(handleHTTPRequest), // #nosec G112
+		Handler:   http.HandlerFunc(handleHTTPRequest), // #nosec G112
+		Protocols: &protocol,
 	} // #nosec G112
 
 	// start the server in a goroutine
