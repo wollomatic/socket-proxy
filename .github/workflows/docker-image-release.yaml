@@ -66,11 +66,11 @@ jobs:
           push: true
           build-args: VERSION=${{ steps.get_tag.outputs.VERSION }}
           tags: |
-            docker.io/wollomatic/socket-proxy:${{ steps.get_tag.outputs.VERSION }}
-            docker.io/wollomatic/socket-proxy:1
+            docker.io/${{ secrets.DOCKERHUB_USERNAME }}/socket-proxy:${{ steps.get_tag.outputs.VERSION }}
+            docker.io/${{ secrets.DOCKERHUB_USERNAME }}/socket-proxy:1
 
       - name: Sign Docker Hub image
-        run: cosign sign --yes --recursive --key env://COSIGN_PRIVATE_KEY docker.io/wollomatic/socket-proxy:${{ steps.get_tag.outputs.VERSION }}@${{ steps.push-dockerhub.outputs.digest }}
+        run: cosign sign --yes --recursive --key env://COSIGN_PRIVATE_KEY docker.io/${{ secrets.DOCKERHUB_USERNAME }}/socket-proxy:${{ steps.get_tag.outputs.VERSION }}@${{ steps.push-dockerhub.outputs.digest }}
         env:
           COSIGN_PRIVATE_KEY: ${{ secrets.COSIGN_PRIVATE_KEY }}
           COSIGN_PASSWORD: ${{ secrets.COSIGN_PASSWORD }}
@@ -84,11 +84,11 @@ jobs:
           push: true
           build-args: VERSION=${{ steps.get_tag.outputs.VERSION }}
           tags: |
-            ghcr.io/wollomatic/socket-proxy:${{ steps.get_tag.outputs.VERSION }}
-            ghcr.io/wollomatic/socket-proxy:1
+            ghcr.io/${{ github.actor }}/socket-proxy:${{ steps.get_tag.outputs.VERSION }}
+            ghcr.io/${{ github.actor }}/socket-proxy:1
 
       - name: Sign GHCR image
-        run: cosign sign --yes --recursive --key env://COSIGN_PRIVATE_KEY ghcr.io/wollomatic/socket-proxy:${{ steps.get_tag.outputs.VERSION }}@${{ steps.push-ghcr.outputs.digest }}
+        run: cosign sign --yes --recursive --key env://COSIGN_PRIVATE_KEY ghcr.io/${{ github.actor }}/socket-proxy:${{ steps.get_tag.outputs.VERSION }}@${{ steps.push-ghcr.outputs.digest }}
         env:
           COSIGN_PRIVATE_KEY: ${{ secrets.COSIGN_PRIVATE_KEY }}
           COSIGN_PASSWORD: ${{ secrets.COSIGN_PASSWORD }}
