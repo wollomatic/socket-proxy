@@ -57,6 +57,11 @@ jobs:
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
 
+      - name: downcase github repository_owner # https://github.com/orgs/community/discussions/25768#discussioncomment-8057564
+        run: |
+          OWNER=${{ github.repository_owner }}
+          echo "GHCR_OWNER=${OWNER@L}" >> "${GITHUB_ENV}"
+
       - name: Build and push Docker Hub image
         uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
         id: push-dockerhub
@@ -84,11 +89,11 @@ jobs:
           push: true
           build-args: VERSION=${{ steps.get_tag.outputs.VERSION }}
           tags: |
-            ghcr.io/${{ github.actor }}/socket-proxy:${{ steps.get_tag.outputs.VERSION }}
-            ghcr.io/${{ github.actor }}/socket-proxy:1
+            ghcr.io/${GHCR_OWNER}/socket-proxy:${{ steps.get_tag.outputs.VERSION }}
+            ghcr.io/${GHCR_OWNER}/socket-proxy:1
 
       - name: Sign GHCR image
-        run: cosign sign --yes --recursive --key env://COSIGN_PRIVATE_KEY ghcr.io/${{ github.actor }}/socket-proxy:${{ steps.get_tag.outputs.VERSION }}@${{ steps.push-ghcr.outputs.digest }}
+        run: cosign sign --yes --recursive --key env://COSIGN_PRIVATE_KEY ghcr.io/${GHCR_OWNER}/socket-proxy:${{ steps.get_tag.outputs.VERSION }}@${{ steps.push-ghcr.outputs.digest }}
         env:
           COSIGN_PRIVATE_KEY: ${{ secrets.COSIGN_PRIVATE_KEY }}
           COSIGN_PASSWORD: ${{ secrets.COSIGN_PASSWORD }}
