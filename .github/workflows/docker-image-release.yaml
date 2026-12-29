@@ -89,11 +89,11 @@ jobs:
           push: true
           build-args: VERSION=${{ steps.get_tag.outputs.VERSION }}
           tags: |
-            ghcr.io/${GHCR_OWNER}/socket-proxy:${{ steps.get_tag.outputs.VERSION }}
-            ghcr.io/${GHCR_OWNER}/socket-proxy:1
+            ghcr.io/${{env.GHCR_OWNER}}/socket-proxy:${{ steps.get_tag.outputs.VERSION }}
+            ghcr.io/${{env.GHCR_OWNER}}/socket-proxy:1
 
       - name: Sign GHCR image
-        run: cosign sign --yes --recursive --key env://COSIGN_PRIVATE_KEY ghcr.io/${GHCR_OWNER}/socket-proxy:${{ steps.get_tag.outputs.VERSION }}@${{ steps.push-ghcr.outputs.digest }}
+        run: cosign sign --yes --recursive --key env://COSIGN_PRIVATE_KEY ghcr.io/${{env.GHCR_OWNER}}/socket-proxy:${{ steps.get_tag.outputs.VERSION }}@${{ steps.push-ghcr.outputs.digest }}
         env:
           COSIGN_PRIVATE_KEY: ${{ secrets.COSIGN_PRIVATE_KEY }}
           COSIGN_PASSWORD: ${{ secrets.COSIGN_PASSWORD }}

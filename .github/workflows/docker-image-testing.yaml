@@ -63,7 +63,7 @@ jobs:
           push: true
           build-args: VERSION=testing-${{ github.sha }}
           tags: |
-            ghcr.io/${GHCR_OWNER}/socket-proxy:testing-${{ github.sha }}
+            ghcr.io/${{env.GHCR_OWNER}}/socket-proxy:testing-${{ github.sha }}
 
 #      - name: Build and push Docker Hub image
 #        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
@@ -92,11 +92,11 @@ jobs:
 #          push: true
 #          build-args: VERSION=testing-${{ github.sha }}
 #          tags: |
-#            ghcr.io/${GHCR_OWNER}/socket-proxy:testing
-#            ghcr.io/${GHCR_OWNER}/socket-proxy:testing-${{ github.sha }}
+#            ghcr.io/${{env.GHCR_OWNER}}/socket-proxy:testing
+#            ghcr.io/${{env.GHCR_OWNER}}/socket-proxy:testing-${{ github.sha }}
 #
 #      - name: Sign GHCR image
-#        run: cosign sign --yes --recursive --key env://COSIGN_PRIVATE_KEY ghcr.io/${GHCR_OWNER}/socket-proxy:testing-${{ github.sha }}@${{ steps.push-ghcr.outputs.digest }}
+#        run: cosign sign --yes --recursive --key env://COSIGN_PRIVATE_KEY ghcr.io/${{env.GHCR_OWNER}}/socket-proxy:testing-${{ github.sha }}@${{ steps.push-ghcr.outputs.digest }}
 #        env:
 #          COSIGN_PRIVATE_KEY: ${{ secrets.COSIGN_PRIVATE_KEY }}
 #          COSIGN_PASSWORD: ${{ secrets.COSIGN_PASSWORD }}
